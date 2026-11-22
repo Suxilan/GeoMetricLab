@@ -23,6 +23,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from .base import AggregatorBase
+from ..modules.signed_power import signed_power
 
 
 # Adapted from cnnimageretrieval-pytorch (MIT).
@@ -38,12 +39,12 @@ class GeM(AggregatorBase):
         p (float): Initial power value. Defaults to 3.0.
         eps (float): Epsilon for numerical stability. Defaults to 1e-6.
         mode (str): Default "clamp" matches the official GeM operator.
-            "abs" explicitly selects the magnitude-pooling variant.
+            "signed" pools positive and negative magnitudes separately with the
+            same exponent, then subtracts their pooled values.
 
     The exponent is an unconstrained shared parameter, as in the original.
     Callers must keep it away from zero and choose suitable optimizer settings.
-    Only the output adapter differs: return ([B,C], auxiliary), rather than
-    the original [B,C,1,1] Tensor.
+    Both modes return a [B,C] descriptor and the shared exponent for observation.
     """
 
     def __init__(
@@ -55,18 +56,19 @@ class GeM(AggregatorBase):
     ) -> None:
         super().__init__(in_channels=in_channels)
         self.out_channels = in_channels
-        self.p = nn.Parameter(torch.ones(1) * p)
+        self.p = nn.Parameter(torch.full((1,), float(p)))
         self.eps = eps
-        if mode not in {"clamp", "abs"}:
-            raise ValueError("mode must be 'clamp' or 'abs'")
+        if mode not in {"clamp", "signed"}:
+            raise ValueError(f"Unsupported GeM mode: {mode!r}")
         self.mode = mode
 
     def _pow_input(self, x: torch.Tensor) -> torch.Tensor:
-        if self.mode == "clamp":
-            return x.clamp_min(self.eps)
-        if self.mode == "abs":
-            return x.abs() + self.eps
-        raise ValueError(f"mode must be 'clamp' or 'abs', got {self.mode}")
+        return x.clamp_min(self.eps)
+
+    def _pool_side(self, values: torch.Tensor) -> torch.Tensor:
+        """Average over all patches, including zeros on the inactive side."""
+        moment = signed_power(values, self.p, self.eps).mean(dim=(-2, -1))
+        return signed_power(moment, self.p.reciprocal(), self.eps)
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Forward pass.
@@ -75,15 +77,15 @@ class GeM(AggregatorBase):
             x (torch.Tensor): Input tensor of shape (B, C, H, W).
 
         Returns:
-            Descriptor [B,C] and auxiliary p [1,1,1], shared across all images.
-            The auxiliary value remains differentiable.
+            Descriptor [B,C] and differentiable global exponent p [1,1,1].
         """
-        p = self.p
-        x_pow = self._pow_input(x).pow(p)
-        x_pow = F.avg_pool2d(x_pow, (x_pow.size(-2), x_pow.size(-1)))
-        x_pow = x_pow.pow(1.0 / p)
-
-        y = x_pow.flatten(1)
-        # Shared parameter for analysis: (1, 1, 1), not sample-specific.
-        aux = {"p": p.view(-1, 1, 1)}
-        return y, aux
+        if self.mode == "signed":
+            x = x.float()
+            positive = self._pool_side(x.clamp_min(0))
+            negative = self._pool_side((-x).clamp_min(0))
+            descriptor = positive - negative
+        else:
+            powered = self._pow_input(x).pow(self.p)
+            pooled = F.avg_pool2d(powered, x.shape[-2:])
+            descriptor = pooled.pow(1.0 / self.p).flatten(1)
+        return descriptor, {"p": self.p.view(1, 1, 1)}

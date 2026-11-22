@@ -378,14 +378,17 @@ Multiplicative schedules retain their ratios. A cosine scheduler with a common
 absolute `eta_min` does not retain exact ratios near its floor; use `eta_min: 0`
 if exact proportional rates are required with `WarmupCosine`.
 
-`GeM` now defaults to the official `clamp(x, eps)` power mean with an unconstrained
-shared exponent. Its gmlab adapter still returns `(descriptor [B,C], {p: [1,1,1]})`.
-`mode: abs` explicitly retains the magnitude-input variant. Old checkpoints keep
-the same `p` state key, but default feature semantics have changed: recompute
-features/caches and compare evaluation policies explicitly. The previous exponent
-floor is removed in both modes; zero or unstable exponents require investigation,
-not silent clipping. The official shared-p optimizer uses a 10x learning rate and
-zero decay; the multiplier remains an explicit experiment choice.
+`GeM` defaults to the official `clamp(x, eps)` power mean with an unconstrained
+shared exponent. Its gmlab adapter returns `(descriptor [B,C], {p: [1,1,1]})`.
+Use `mode: signed` to pool positive and negative magnitudes separately with the
+shared exponent and subtract the results. This replaces the `abs` mode.
+Use the original operator to reproduce descriptors from an `abs` checkpoint.
+Recompute cached descriptors when changing the pooling operator.
+See the [GeM operator documentation](models/aggregator/README.md) for the formula.
+
+Keep the exponent away from zero. The official shared-p optimizer uses a 10x
+learning rate and zero decay. The multiplier remains an explicit experiment
+choice.
 
 ## Parameter, auxiliary-output and image observations
 

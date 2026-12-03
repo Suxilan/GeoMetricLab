@@ -577,3 +577,73 @@ Known negatives reserve `floor(quota * hard_neg_ratio)`
 slots when available; positives then negatives precede other candidates.
 Sampling never duplicates nodes. Pass a NumPy `rng` to reproduce a selection, or
 use the default worker-seeded NumPy state.
+
+### Directed continuous objectives
+
+`BoundObjective(outputs={"query": "q", "key": "k"}, arguments={"relations":
+"relations", "scores": "scores", "modalities": "modalities"}, objective=...)`
+binds two floating model outputs with matching leading row counts. `outputs`
+is mutually exclusive with `output`; output argument names cannot collide with
+supervision argument names. Selection preserves each tensor's autograd graph.
+
+`DirectedRelationObjective(loss={type: SoftSigmoidLoss, reduction: per_row})`
+accepts aligned `query` and `key` `[M,D]`, binary `relations`, continuous `scores`
+`[M,M]` and optional `modalities` (M opaque strings). Scores and modalities remain
+explicit top-level supervision keys; they are not fields of `RelationSupervision`.
+`bind_dataset_relations` binds the same source-scoped `SceneRelations` queries
+through `BoundObjective` and `GeoMetricLoss` compositions.
+
+Both `MetricObjective` and `DirectedRelationObjective` use shared candidate
+collection and authoritative full-graph resolution. The resolver preserves known
+neutral scores, unknown directed edges and observed zeros, and rejects local GT
+contradictions. Only `exclusive_scenes=True` enables cross-scene negatives; equal
+physical `(scene_id, sample_id)` candidates are excluded. Gathered modalities keep
+rank order; all ranks must consistently provide or omit modality metadata.
+Arbitrary strings require a small object gather because Lightning's injected
+`all_gather` transports tensors. Descriptor gathers continue to use the injected
+Lightning runtime when available, with PyTorch transport for independent use.
+
+`MetricObjective(query=q, key=k, relations=...)` (also `embeddings`/`ref_emb`)
+runs native PML losses/miners over two aligned streams with explicit relation GT.
+The labels/explicit-tuples entry point retains its existing single-stream path.
+PML's native `ref_emb` executes the loss math; nontransitive graphs are not labels.
+
+`SoftSigmoidLoss` is independently usable in PyTorch, without training imports.
+It consumes `query [A,D]`, `key [R,D]`, `targets [A,R]`, boolean `known [A,R]`,
+optional nonnegative `pair_weights`, and optional modality names (use
+`ref_modalities` for a rectangular candidate set). Its default similarity is
+`exp(logit_scale) * normalize(query) @ normalize(key).T + logit_bias`.
+`init_logit_scale=10`, `max_logit_scale=100`, `init_logit_bias=-10` configure
+log-parameterized scale and bias. `learnable_scale` and `learnable_bias` default
+to true; fixed values are checkpoint buffers. Computation disables autocast and
+uses FP32. Known targets must be finite probabilities; unknown targets are zeroed
+before BCE. Empty supervision returns a differentiable zero connected to both
+streams, scale and bias. Detached telemetry includes `logit_scale` (the actual
+clamped scale), `logit_bias`, `active_pairs`, `pos_mean_sim` and `neg_mean_sim`.
+
+The reductions are `mean` (weighted known pairs), `per_row` (mean of nonempty
+weighted row means), `pos_neg_balanced` (mean of active target partitions above
+and below `pos_threshold`, default zero), and `per_modality_pair` (sample-weighted
+mean within each ordered modality pair, then a modality-weighted group mean).
+`modality_pair_weights={"m1->m2": 1, "m2->m1": 0.5}` can be configured on the
+training wrapper or standalone soft loss. Unspecified pairs default to zero when
+a mapping is supplied and one otherwise; `default_pair_weight` overrides that
+choice. Zero-weight pairs contribute no loss or gradient. In the group reduction,
+modality weights mix group means once, without giving dense groups extra weight.
+Configuring a modality map on the loss and explicit modality settings on its
+wrapper simultaneously raises ValueError.
+Explicit local sample pair weights are gathered as rank blocks; unprovided
+cross-rank weights remain zero even when the full graph supplies those relations.
+
+An injected soft `nn.Module` replaces only tensor math: its callable receives
+`query, key, targets, known` and keyword inputs `pair_weights`, `modalities`,
+`modality_pair_matrix`, and returns a mapping with scalar `loss`. It owns its
+normalization and mathematical parameters. The wrapper owns gathering, GT lookup,
+identity exclusions and configured modality-pair matrix construction.
+
+Each rank evaluates the same global scalar without a world-size multiplier.
+Differentiable gather sums remote contributions to the local embeddings, so their
+raw gradients are world-size times the single-global-batch slice. DDP's parameter
+averaging cancels that replication; model and loss parameter gradients match the
+single-process global objective. Unequal/empty local row counts are supported.
+This CPU/gloo evidence does not replace GPU/NCCL/AMP acceptance at standard scale.

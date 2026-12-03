@@ -25,6 +25,9 @@ class RelationBatch(NamedTuple):
     scene_ids: torch.Tensor
     sample_ids: torch.Tensor
     num_groups: int
+    references: torch.Tensor | None = None
+    scores: torch.Tensor | None = None
+    modalities: tuple[str, ...] | None = None
 
 
 class RelationReferences(NamedTuple):
@@ -43,7 +46,12 @@ class RelationReferences(NamedTuple):
 
 def local_references(batch: RelationBatch) -> RelationReferences:
     """Use the batch's [M,D] descriptors as its reference set at offset zero."""
-    return RelationReferences(batch.embeddings, batch.scene_ids, batch.sample_ids, 0)
+    return RelationReferences(
+        batch.embeddings if batch.references is None else batch.references,
+        batch.scene_ids,
+        batch.sample_ids,
+        0,
+    )
 
 
 def anchor_relations(
@@ -119,4 +127,17 @@ def apply_candidate_policy(
     positive, negative = anchor_relations(
         batch, local_references(batch), exclusive_scenes
     )
-    return batch._replace(positive=positive, negative=negative)
+    known = batch.known | positive | negative
+    same_image = (
+        (batch.scene_ids[:, None] == batch.scene_ids[None, :])
+        & (batch.scene_ids[:, None] >= 0)
+        & (batch.sample_ids[:, None] == batch.sample_ids[None, :])
+        & (batch.sample_ids[:, None] >= 0)
+    )
+    known &= ~same_image
+    scores = batch.scores
+    if scores is not None:
+        scores = scores.masked_fill(~known | (negative & ~batch.known), 0)
+    return batch._replace(
+        positive=positive, negative=negative, known=known, scores=scores
+    )

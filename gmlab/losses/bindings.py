@@ -15,6 +15,9 @@ class BoundObjective(ContextualLoss):
 
     ``output`` selects a Tensor from a model-output mapping; None accepts an
     already selected Tensor. Its leading dimension denotes model input rows.
+    ``outputs`` alternatively maps objective keyword names to multiple floating
+    model outputs [N,...], sharing the same leading dimension. It is mutually
+    exclusive with output and cannot collide with arguments.
     ``arguments`` maps objective keyword names to independent supervision keys.
     Values are passed intact: labels, relations, tuple directions and identities
     are validated by their owning data/target components, never reconstructed.
@@ -27,6 +30,7 @@ class BoundObjective(ContextualLoss):
         objective: nn.Module | Mapping[str, Any],
         *,
         output: str | None = None,
+        outputs: Mapping[str, str] | None = None,
         arguments: Mapping[str, str] | None = None,
     ) -> None:
         super().__init__()
@@ -39,6 +43,26 @@ class BoundObjective(ContextualLoss):
             raise TypeError(
                 "BoundObjective.arguments must map parameter names to GT names"
             )
+        if outputs is not None:
+            if output is not None:
+                raise ValueError("output and outputs are mutually exclusive")
+            if (
+                not isinstance(outputs, Mapping)
+                or not outputs
+                or any(
+                    not isinstance(key, str)
+                    or not key
+                    or not isinstance(value, str)
+                    or not value
+                    for key, value in outputs.items()
+                )
+            ):
+                raise ValueError(
+                    "outputs must map nonempty argument names to output names"
+                )
+            if set(outputs) & set(arguments or {}):
+                raise ValueError("outputs and arguments keys must not collide")
+        self.outputs = None if outputs is None else dict(outputs)
         self.output = output
         self.arguments = dict(arguments or {})
         if any(
@@ -66,7 +90,9 @@ class BoundObjective(ContextualLoss):
                     f"BoundObjective: missing model output {self.output!r}"
                 )
             selected = embeddings[self.output]
-        if not torch.is_tensor(selected) or selected.ndim == 0:
+        if self.outputs is None and (
+            not torch.is_tensor(selected) or selected.ndim == 0
+        ):
             raise ValueError(
                 "BoundObjective requires a Tensor [N,...]; select a named output explicitly"
             )
@@ -81,7 +107,28 @@ class BoundObjective(ContextualLoss):
         arguments = {
             parameter: sources[source] for parameter, source in self.arguments.items()
         }
-        result = self.objective(selected, **arguments)
+        if self.outputs is not None:
+            if not isinstance(embeddings, Mapping):
+                raise ValueError("outputs requires a model-output mapping")
+            if set(self.outputs.values()) - embeddings.keys():
+                raise ValueError("Missing selected model outputs")
+            selected_outputs = {
+                key: embeddings[name] for key, name in self.outputs.items()
+            }
+            if any(
+                not torch.is_tensor(value)
+                or value.ndim < 2
+                or not value.is_floating_point()
+                for value in selected_outputs.values()
+            ):
+                raise ValueError("Selected outputs must be floating tensors [N,...]")
+            if len({len(value) for value in selected_outputs.values()}) != 1:
+                raise ValueError(
+                    "Selected outputs must have matching leading dimensions"
+                )
+            result = self.objective(**selected_outputs, **arguments)
+        else:
+            result = self.objective(selected, **arguments)
         if torch.is_tensor(result):
             result = {"loss": result}
         if not isinstance(result, Mapping):

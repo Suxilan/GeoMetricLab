@@ -4,6 +4,7 @@ import torch
 
 from ..losses.distributed import MetricCollectives
 from .candidates import RelationBatch
+from ..utils.distributed import gather_objects, broadcast_object
 
 
 class CandidateCollectives(MetricCollectives):
@@ -30,6 +31,30 @@ class CandidateCollectives(MetricCollectives):
         for index, count in enumerate(group_counts):
             groups[index] = groups[index] + offset
             offset += count
+        references = (
+            None
+            if batch.references is None
+            else torch.cat(
+                self.gather_variable(batch.references, sizes, sync_grads=True)
+            )
+        )
+        scores = (
+            None
+            if batch.scores is None
+            else torch.block_diag(
+                *self.gather_variable(batch.scores, sizes, square=True)
+            )
+        )
+        modalities = batch.modalities
+        if modalities is not None and self.active:
+            # Strings need an object primitive; runtime tensor gather cannot
+            # represent arbitrary opaque names without a shared vocabulary.
+            parts = gather_objects(modalities)
+            modalities = broadcast_object(
+                tuple(name for part in parts for name in part)
+                if self.rank == 0
+                else None
+            )
         return RelationBatch(
             embeddings,
             *matrices,
@@ -37,6 +62,9 @@ class CandidateCollectives(MetricCollectives):
             torch.cat(self.gather_variable(batch.scene_ids, sizes)),
             torch.cat(self.gather_variable(batch.sample_ids, sizes)),
             sum(group_counts),
+            references,
+            scores,
+            modalities,
         )
 
     def ids(

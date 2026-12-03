@@ -77,6 +77,8 @@ _COMPONENTS = {
     "SCPP": "gmlab.models.aggregator.scpp.SCPP",
     "MetricObjective": "gmlab.training.metric.MetricObjective",
     "PMLObjective": "gmlab.losses.objectives.PMLObjective",
+    "SoftSigmoidLoss": "gmlab.losses.soft_sigmoid.SoftSigmoidLoss",
+    "DirectedRelationObjective": "gmlab.training.directed.DirectedRelationObjective",
     "BoundObjective": "gmlab.losses.bindings.BoundObjective",
     "GeoMetricLoss": "gmlab.losses.geo_metric_loss.GeoMetricLoss",
     "OverlapRankingObjective": "gmlab.losses.pml.overlap_ranking.OverlapRankingObjective",

@@ -22,12 +22,13 @@ from ..losses.objectives import (
 from ..losses.registry import build_loss, build_pml_component
 from .collectives import CandidateCollectives
 from .candidates import (
-    anchor_relations,
-    apply_candidate_policy,
-    bind_relations,
     local_references,
 )
 from .indices import pair_indices
+from .relations import (
+    bind_relation_resolver,
+    prepare_relation_candidates,
+)
 from ..miners import mine_candidates
 from ..miners.statistics import pair_counts, label_pair_counts, retention_reports
 from ..miners.candidates import relation_miner_adapter
@@ -244,45 +245,24 @@ class MetricObjective(ContextualLoss):
         Source keys travel with supervision, so named objectives cannot silently
         replace another GT's observed masks using a Dataset-wide default query.
         """
-        if resolver.key is None:
-            raise ValueError("A bound relation resolver requires a source key")
-        if resolver.key in self.relation_resolvers:
-            raise ValueError(f"Duplicate relation source: {resolver.key}")
-        self.relation_resolvers[resolver.key] = resolver
+        bind_relation_resolver(self.relation_resolvers, resolver)
 
-    def _resolve_relation_gt(self, batch, source, collectives):
-        if source is None:
-            return batch
-        query_error = None
-        try:
-            resolver = self.relation_resolvers[source]
-            positive, negative = resolver(batch.scene_ids, batch.sample_ids)
-            if (batch.positive & ~positive).any() or (batch.negative & ~negative).any():
-                raise ValueError("Full GT query contradicts observed batch supervision")
-        except (ValueError, KeyError, IndexError) as error:
-            query_error = (
-                f"ValueError: Cannot resolve relation source {source!r}: {error}"
-            )
-        check_rank_consistency(query_error, None, enabled=collectives.active)
-        if query_error is not None:
-            raise ValueError(query_error)
-        return batch._replace(
-            positive=positive, negative=negative, known=positive | negative
-        )
-
-    def _prepare_relations(self, values, relations, pair_weights, collectives):
+    def _prepare_relations(
+        self, values, relations, pair_weights, collectives, key=None
+    ):
         """Bind static masks to local/global reference rows, then select candidates."""
         if not self.supports_relations:
             raise ValueError(f"{self.loss_fn_name} requires class IDs")
-        batch = bind_relations(values, relations, pair_weights)
-        if collectives.active:
-            batch = collectives.global_relations(batch)
-        batch = self._resolve_relation_gt(batch, relations.source, collectives)
-        batch = apply_candidate_policy(batch, relations.exclusive_scenes)
-        references = local_references(batch)
-        positive, negative = anchor_relations(
-            batch, references, relations.exclusive_scenes
+        batch = prepare_relation_candidates(
+            values,
+            relations,
+            pair_weights,
+            collectives,
+            self.relation_resolvers,
+            key=key,
         )
+        references = local_references(batch)
+        positive, negative = batch.positive, batch.negative
         self.last_pair_shape = tuple(positive.shape)
         mining_error = None
         indices = None
@@ -348,7 +328,7 @@ class MetricObjective(ContextualLoss):
         references = (
             prepared.embeddings if prepared.references is None else prepared.references
         )
-        return value + references.sum() * 0
+        return value + (references.sum() + prepared.embeddings.sum()) * 0
 
     def _input_signature(
         self, embeddings, labels, relations, pair_weights, indices_tuple, collectives
@@ -402,9 +382,12 @@ class MetricObjective(ContextualLoss):
 
     def forward(
         self,
-        embeddings: torch.Tensor,
+        embeddings: torch.Tensor | None = None,
         labels: torch.Tensor | None = None,
         *,
+        query: torch.Tensor | None = None,
+        key: torch.Tensor | None = None,
+        ref_emb: torch.Tensor | None = None,
         relations: RelationSupervision | None = None,
         pair_weights: torch.Tensor | None = None,
         indices_tuple: IndicesTuple | None = None,
@@ -412,6 +395,9 @@ class MetricObjective(ContextualLoss):
     ) -> dict[str, torch.Tensor]:
         """Return scalar loss/reports for descriptors [A,D] and prepared supervision.
 
+        query/key (or embeddings/ref_emb) may instead bind two aligned [M,D]
+        streams with explicit relations. Labels/tuples retain the single-stream
+        path; class labels are never fabricated from directed annotations.
         Explicit tuples may accompany labels. With distributed execution their
         rank-local indices are offset into the gathered row space; no unobserved
         cross-rank pairs are added. Static relation candidates retain identity
@@ -430,11 +416,37 @@ class MetricObjective(ContextualLoss):
         tuple is prepared; it is not a classification or retrieval accuracy.
         """
         collectives = CandidateCollectives(self.distributed, gather_fn)
+        selection_error = None
+        if query is not None:
+            if embeddings is not None:
+                selection_error = "ValueError: Supply embeddings or query, not both"
+            embeddings = query
+        if ref_emb is not None:
+            if key is not None:
+                selection_error = "ValueError: Supply key or ref_emb, not both"
+            key = ref_emb
         error, signature = None, None
         try:
+            if selection_error:
+                raise ValueError(selection_error)
+            if key is not None:
+                if relations is None:
+                    raise ValueError(
+                        "Dual streams require explicit relation supervision"
+                    )
+                if (
+                    not torch.is_tensor(key)
+                    or not key.is_floating_point()
+                    or key.shape != embeddings.shape
+                    or key.device != embeddings.device
+                    or key.dtype != embeddings.dtype
+                ):
+                    raise ValueError(
+                        "key must match query shape, device and dtype [M,D]"
+                    )
             signature = self._input_signature(
                 embeddings, labels, relations, pair_weights, indices_tuple, collectives
-            )
+            ) + (key is not None,)
         except (TypeError, ValueError, IndexError, AttributeError) as exc:
             error = f"{type(exc).__name__}: {exc}"
         check_rank_consistency(error, signature, enabled=self.distributed)
@@ -447,9 +459,15 @@ class MetricObjective(ContextualLoss):
             )
             if self.normalize_embeddings:
                 values = F.normalize(values, dim=-1, eps=1e-6)
+            references = key
+            if references is not None:
+                if references.dtype in (torch.float16, torch.bfloat16):
+                    references = references.float()
+                if self.normalize_embeddings:
+                    references = F.normalize(references, dim=-1, eps=1e-6)
             if relations is not None:
                 prepared = self._prepare_relations(
-                    values, relations, pair_weights, collectives
+                    values, relations, pair_weights, collectives, key=references
                 )
             else:
                 prepared = self._prepare_native(
@@ -525,6 +543,8 @@ def validate_metric_inputs(embeddings, labels, relations, indices_tuple):
     for mask in (relations.positive, relations.negative, relations.known):
         if mask.shape != (count, count) or mask.dtype != torch.bool:
             raise ValueError("Prepared relation masks must be boolean [M,M]")
+    if ((relations.positive | relations.negative) & ~relations.known).any():
+        raise ValueError("Positive and negative pairs must be known")
     if (relations.positive & relations.negative).any():
         raise ValueError("Prepared positive and negative masks must be disjoint")
     validate_relation_identities(relations)

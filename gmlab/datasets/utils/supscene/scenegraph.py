@@ -6,8 +6,8 @@ name_to_id mapping), then the NPZ images/filenames field, then sorted filenames
 in images/. Indices address this exact order; changing it changes GT identities.
 Image roots may be supplied independently from the annotation directory.
 
-Weights are clipped to [0,1], self loops removed and undirected duplicates use max.
-Dense subgraph construction preserves the existing missing-edge-as-zero rule;
+Weights are clipped to [0,1], self loops removed and duplicate edges use max.
+Graphs are undirected and missing edges are known zeros by default;
 this module does not infer relationships from current embeddings or class IDs.
 """
 
@@ -38,7 +38,24 @@ class SceneGraph:
     physical image identities. No optimizer, Trainer or online queue is owned.
     """
 
-    def __init__(self, scene_dir: str, image_root: Optional[str] = None):
+    def __init__(
+        self,
+        scene_dir: str,
+        image_root: Optional[str] = None,
+        *,
+        directed: bool = False,
+        missing_as_unknown: bool = False,
+        weight_field: str | None = None,
+    ):
+        if type(directed) is not bool or type(missing_as_unknown) is not bool:
+            raise TypeError("Graph direction and missing-edge policy must be bool")
+        if weight_field is not None and (
+            not isinstance(weight_field, str) or not weight_field
+        ):
+            raise ValueError("weight_field must be a nonempty string")
+        self.directed = directed
+        self.missing_as_unknown = missing_as_unknown
+        self.weight_field = weight_field
         self.scene_dir = scene_dir
         if image_root is not None:
             if not os.path.isdir(image_root):
@@ -61,16 +78,23 @@ class SceneGraph:
 
             row = self._read_node_indices(data, ["row", "rows"])
             col = self._read_node_indices(data, ["col", "cols"])
-            val = self._read_npz_field(data, ["weight", "val", "vals"]).astype(
-                np.float32
-            )
+            val = self._read_npz_field(
+                data,
+                [weight_field]
+                if weight_field is not None
+                else ["weight", "val", "vals"],
+            ).astype(np.float32)
         if row.ndim != 1 or col.shape != row.shape or val.shape != row.shape:
             raise ValueError("COO row, col and weight must be aligned vectors")
         if not np.isfinite(val).all():
             raise ValueError("Scene overlap weights must be finite")
 
-        rows, cols = np.concatenate([row, col]), np.concatenate([col, row])
-        values = np.clip(np.concatenate([val, val]), 0.0, 1.0)
+        rows, cols = (
+            (row, col)
+            if directed
+            else (np.concatenate([row, col]), np.concatenate([col, row]))
+        )
+        values = np.clip(val if directed else np.concatenate([val, val]), 0.0, 1.0)
         keep = rows != cols
         rows, cols, values = rows[keep], cols[keep], values[keep]
         # Stable first-occurrence order preserves neighbor order on unique data.
@@ -169,6 +193,17 @@ class SceneGraph:
             np.ndarray: Dense overlap matrix O of shape (n, n), dtype float32.
             Repeated indices repeat the same physical node's row and column.
         """
+        return self.dense_relations(idx, add_self=add_self)[0]
+
+    def dense_relations(
+        self, idx: np.ndarray, *, add_self: bool = False
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return float32 scores and bool known masks [n,n] in selected order.
+
+        Explicit zero edges are known. Duplicate physical nodes remain excluded
+        unless add_self=True. Directed duplicates use their maximum weight.
+        COO selection and repeated-node expansion use vectorized NumPy indexing.
+        """
         idx = integer_tensor(
             idx, name="Subgraph node indices", minimum=0, maximum=self.N - 1
         ).numpy()
@@ -180,14 +215,25 @@ class SceneGraph:
         local_positions[unique_nodes] = np.arange(count, dtype=np.int64)
         source, target = local_positions[self.row], local_positions[self.col]
         selected = (source >= 0) & (target >= 0)
-        overlap = np.zeros((count, count), dtype=np.float32)
-        overlap[source[selected], target[selected]] = self.val[selected]
+        source, target = source[selected], target[selected]
+        scores = np.zeros((count, count), dtype=np.float32)
+        scores[source, target] = self.val[selected]
+        known = np.full(
+            (count, count), not getattr(self, "missing_as_unknown", False), dtype=bool
+        )
+        known[source, target] = True
+        np.fill_diagonal(known, add_self)
         if add_self:
-            np.fill_diagonal(overlap, 1.0)
-        return overlap[inverse[:, None], inverse[None, :]]
+            np.fill_diagonal(scores, 1.0)
+        expanded = np.ix_(inverse, inverse)
+        return scores[expanded], known[expanded]
 
     def neighbor_lists(
-        self, iou_th: float = 0.2, *, preserve_multiplicity: bool = False
+        self,
+        iou_th: float = 0.2,
+        *,
+        preserve_multiplicity: bool = False,
+        direction: str = "out",
     ) -> List[List[int]]:
         """Return unique thresholded graph neighbors, in first-occurrence order.
 
@@ -195,6 +241,8 @@ class SceneGraph:
         (including their original clipped weights) for the existing anchor-expand
         sampling protocol. Repeated records affect exposure, never canonical GT.
         """
+        if direction not in {"out", "in", "both"}:
+            raise ValueError("direction must be out, in or both")
         row, col, values = self.row, self.col, self.val
         if preserve_multiplicity and self._annotation_order is not None:
             row, col = row[self._annotation_order], col[self._annotation_order]
@@ -206,7 +254,14 @@ class SceneGraph:
         adjacency: List[List[int]] = [[] for _ in range(self.N)]
         selected = values >= iou_th
         for source, target in zip(row[selected], col[selected]):
-            adjacency[int(source)].append(int(target))
+            if direction in {"out", "both"} and (
+                preserve_multiplicity or int(target) not in adjacency[int(source)]
+            ):
+                adjacency[int(source)].append(int(target))
+            if direction in {"in", "both"} and (
+                preserve_multiplicity or int(source) not in adjacency[int(target)]
+            ):
+                adjacency[int(target)].append(int(source))
         return adjacency
 
     def fetch_nodes(self, idx: int) -> Tuple[np.ndarray, np.ndarray]:

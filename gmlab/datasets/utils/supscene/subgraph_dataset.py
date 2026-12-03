@@ -51,6 +51,9 @@ class SubgraphDataset(GeoDataset, ABC):
         identity_namespace: str | None = None,
         modalities=("image",),
         sampling_multiplier: float = 1.0,
+        directed: bool = False,
+        missing_as_unknown: bool = False,
+        weight_field: str | None = None,
     ):
         """Compose scene loading, node selection and an epoch exposure plan.
 
@@ -83,6 +86,11 @@ class SubgraphDataset(GeoDataset, ABC):
         self.scene_graphs: List[Any] = []
         self.scenes: List[Any] = []
 
+        self.graph_options = dict(
+            directed=directed,
+            missing_as_unknown=missing_as_unknown,
+            weight_field=weight_field,
+        )
         self._prepare_dataset()
 
         if self.min_images_per_scene > 0:
@@ -294,7 +302,9 @@ class SubgraphDataset(GeoDataset, ABC):
         node_indices, scene_graph = self._sample_subgraph(request)
         node_count = int(node_indices.shape[0])
 
-        overlap = scene_graph.dense_overlap(node_indices, add_self=True)  # (n, n)
+        overlap, pair_mask = scene_graph.dense_relations(node_indices, add_self=False)
+        # Preserve the historical overlap self values; supervision excludes them.
+        overlap[node_indices[:, None] == node_indices[None, :]] = 1.0
 
         paths = [scene_graph.image_paths[i] for i in node_indices.tolist()]
 
@@ -328,6 +338,7 @@ class SubgraphDataset(GeoDataset, ABC):
             ),
             "node_idx": torch.from_numpy(node_indices).long(),
             "overlap": torch.from_numpy(overlap),
+            "pair_mask": torch.from_numpy(pair_mask),
             "image_paths": paths,
             "images": images,
             "num_nodes": node_count,

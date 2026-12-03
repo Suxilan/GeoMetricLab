@@ -541,3 +541,39 @@ expanded across images for observation; `broadcast_batch` is not needed.
 magnitude-input adaptation. Native autocast and dtype promotion are retained.
 As with GeM, exponents are unconstrained during optimization and must remain
 away from zero. Optimizer learning-rate multipliers are explicit recipe choices.
+
+### Directed static scene relations
+
+`SceneGraph(..., directed=True, missing_as_unknown=True, weight_field="weight")`
+keeps outgoing COO edges, including explicit zero scores. Weights must be finite,
+are clipped to `[0, 1]`, and duplicate edges use their maximum.
+`dense_relations(indices)` returns float32 scores and boolean known masks `[N,N]`;
+missing edges and repeated physical images are excluded. Defaults retain symmetric
+missing-as-zero annotations. `neighbor_lists(direction="out" | "in" | "both")`
+selects edge orientation.
+
+`SceneRelations.resolve(scene_ids, sample_ids)` returns `(scores, known, positive,
+negative)` on the input device; cross-scene entries remain unknown for the training
+exclusivity policy. Its `provenance` records each graph's annotation semantics.
+The existing callable interface still returns only positive and negative masks.
+
+`SubgraphDataset` readers can pass `graph_options` into `SceneGraph` construction.
+The University1652 reader exposes these options and arbitrary configured `views`.
+Items carry `pair_mask`; `PadSubgraphs` preserves it and aligns continuous scores
+and opaque modality strings in top-level `supervision["scores"]` (float32 `[M,M]`,
+zero where unknown) and optional `supervision["modalities"]` (a tuple of `M` strings
+in valid-row order). `RelationSupervision` retains only binary masks and identity
+metadata; objectives consume continuous scores and modalities through explicit
+bindings.
+
+`PrioritySubgraphSampler` accepts ordered `modality_priority`, matching
+`modality_quotas` (integer caps or `None` for remaining capacity), and optional
+`pos_th`, `hard_neg_th`, `hard_neg_ratio`. Missing modalities consume no budget;
+subsequent modalities fill within their caps. Selection uses outgoing known GT
+from earlier modalities by default. Optional `anchor_modalities` must be a unique
+subset of `modality_priority`; when set, only selected nodes of those modalities
+classify candidates. Missing anchors leave ordinary candidate selection in effect.
+Known negatives reserve `floor(quota * hard_neg_ratio)`
+slots when available; positives then negatives precede other candidates.
+Sampling never duplicates nodes. Pass a NumPy `rng` to reproduce a selection, or
+use the default worker-seeded NumPy state.

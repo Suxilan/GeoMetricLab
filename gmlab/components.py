@@ -82,6 +82,7 @@ _COMPONENTS = {
     "OverlapRankingObjective": "gmlab.losses.pml.overlap_ranking.OverlapRankingObjective",
     "SubgraphDatasetCollection": "gmlab.datasets.utils.supscene.collection.SubgraphDatasetCollection",
     "ClassDatasetCollection": "gmlab.datasets.utils.classification.ClassDatasetCollection",
+    "PrioritySubgraphSampler": "gmlab.datasets.utils.supscene.subgraph_sampler.PrioritySubgraphSampler",
     "SubgraphSampler": "gmlab.datasets.utils.supscene.subgraph_sampler.SubgraphSampler",
     "SequentialSampler": "torch.utils.data.SequentialSampler",
     "RandomSampler": "torch.utils.data.RandomSampler",

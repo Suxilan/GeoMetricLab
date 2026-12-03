@@ -4,6 +4,7 @@ import random
 import math
 from numbers import Integral
 from typing import List, Dict
+from collections.abc import Sequence
 import numpy as np
 
 from .scenegraph import SceneGraph
@@ -217,3 +218,126 @@ class SubgraphSampler:
         indices = np.array(nodes, dtype=np.int64)
         np.random.shuffle(indices)
         return indices
+
+
+class PrioritySubgraphSampler:
+    """Select unique nodes by ordered modality caps and outgoing static GT.
+
+    Quotas are maxima; None consumes the remaining budget. Unused capacity
+    flows to later modalities without exceeding their caps. Unlisted modalities
+    are excluded. rng accepts a NumPy Generator; None uses worker-seeded NumPy.
+    anchor_modalities restricts relation guidance to selected nodes of those
+    modalities; None uses all previously selected nodes. Missing anchors leave
+    ordinary candidate selection in effect. Hard negatives must be known and
+    have no positive edge from any eligible anchor.
+    """
+
+    def __init__(
+        self,
+        modality_priority,
+        modality_quotas,
+        *,
+        pos_th=0.2,
+        hard_neg_th=0.0,
+        hard_neg_ratio=0.0,
+        rng=None,
+        anchor_modalities: Sequence[str] | None = None,
+    ):
+        if isinstance(modality_priority, (str, bytes)):
+            raise TypeError("modality_priority must be a sequence")
+        self.priority = tuple(modality_priority)
+        if (
+            not self.priority
+            or len(set(self.priority)) != len(self.priority)
+            or any(not isinstance(name, str) or not name for name in self.priority)
+        ):
+            raise ValueError("modality_priority must contain unique nonempty names")
+        if set(modality_quotas) != set(self.priority):
+            raise ValueError("Provide a quota for every priority modality")
+        if anchor_modalities is not None:
+            if isinstance(anchor_modalities, (str, bytes)) or not isinstance(
+                anchor_modalities, Sequence
+            ):
+                raise TypeError("anchor_modalities must be a sequence of names")
+            if (
+                any(not isinstance(name, str) or not name for name in anchor_modalities)
+                or not set(anchor_modalities) <= set(self.priority)
+                or len(set(anchor_modalities)) != len(anchor_modalities)
+            ):
+                raise ValueError("anchor_modalities must be a unique priority subset")
+            anchor_modalities = tuple(anchor_modalities)
+        self.anchor_modalities = anchor_modalities
+        self.quotas = dict(modality_quotas)
+        for quota in self.quotas.values():
+            if quota is not None and (
+                isinstance(quota, bool) or not isinstance(quota, Integral) or quota < 0
+            ):
+                raise ValueError("Quotas must be nonnegative integers or None")
+        if (
+            not math.isfinite(pos_th)
+            or not 0 <= hard_neg_ratio <= 1
+            or (
+                hard_neg_th is not None
+                and (not math.isfinite(hard_neg_th) or hard_neg_th >= pos_th)
+            )
+        ):
+            raise ValueError("Invalid relation thresholds or hard-negative ratio")
+        self.pos_th = pos_th
+        self.hard_neg_th = hard_neg_th
+        self.hard_neg_ratio = hard_neg_ratio
+        self.rng = rng
+
+    def sample(self, graph, n_sub, *, rng=None):
+        """Return int64 [N] indices, N <= n_sub, without fabricated repeats."""
+        if isinstance(n_sub, bool) or not isinstance(n_sub, Integral) or n_sub < 1:
+            raise ValueError("n_sub must be a positive integer")
+        modalities = getattr(graph, "modalities", None)
+        if modalities is None or len(modalities) != graph.N:
+            raise ValueError("Priority sampling requires aligned graph modalities")
+        rng = rng if rng is not None else self.rng
+        rng = np.random if rng is None else rng
+        selected = []
+        for name in self.priority:
+            candidates = np.array(
+                [i for i, value in enumerate(modalities) if value == name]
+            )
+            quota = self.quotas[name]
+            count = min(
+                len(candidates),
+                n_sub - len(selected),
+                n_sub if quota is None else quota,
+            )
+            if count == 0:
+                continue
+            candidates = rng.permutation(candidates).tolist()
+            positives, negatives = [], []
+            anchors = [
+                node
+                for node in selected
+                if self.anchor_modalities is None
+                or modalities[node] in self.anchor_modalities
+            ]
+            if anchors:
+                indices = np.array(anchors + candidates, dtype=np.int64)
+                scores, known = graph.dense_relations(indices)
+                scores = scores[: len(anchors), len(anchors) :]
+                known = known[: len(anchors), len(anchors) :]
+                positive = (known & (scores >= self.pos_th)).any(axis=0)
+                negative = np.zeros(len(candidates), dtype=bool)
+                if self.hard_neg_th is not None:
+                    negative = (known & (scores <= self.hard_neg_th)).any(
+                        axis=0
+                    ) & ~positive
+                positives = [node for node, keep in zip(candidates, positive) if keep]
+                negatives = [node for node, keep in zip(candidates, negative) if keep]
+            reserve = min(len(negatives), int(count * self.hard_neg_ratio))
+            chosen = positives[: count - reserve] + negatives[:reserve]
+            chosen_set = set(chosen)
+            for node in positives + negatives + candidates:
+                if len(chosen) == count:
+                    break
+                if node not in chosen_set:
+                    chosen.append(node)
+                    chosen_set.add(node)
+            selected.extend(chosen)
+        return np.asarray(selected, dtype=np.int64)

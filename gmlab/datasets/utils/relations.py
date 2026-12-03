@@ -260,6 +260,7 @@ def prepare_relation_supervision(
     pair_mask: torch.Tensor | None = None,
     scene_ids=None,
     sample_ids=None,
+    modalities=None,
     pos_th: float = 0.3,
     neg_th: float | None = None,
     exclusive_scenes: bool = False,
@@ -272,6 +273,9 @@ def prepare_relation_supervision(
     scores/known are continuous [M,M] annotations; groups [M] addresses the
     original sampled subgraphs. Names describe data, not consuming objectives.
     Experiment bindings decide which fields a metric or regularizer receives.
+    Optional modalities are per-group sequences aligned with valid or padded
+    rows; the top-level output is a tuple of strings in valid-row order.
+    Continuous scores and modalities stay separate from binary relations.
     Optional pair_weights apply the explicit data-side positive-score policy.
     """
     relations = prepare_relations(
@@ -284,7 +288,7 @@ def prepare_relation_supervision(
         neg_th=neg_th,
         exclusive_scenes=exclusive_scenes,
     )
-    scores = continuous_relation_scores(overlap, relations)
+    scores = continuous_relation_scores(overlap, relations).float()
     supervision = {
         "relations": relations,
         "scores": scores,
@@ -292,6 +296,32 @@ def prepare_relation_supervision(
         "groups": relations.groups,
         "num_groups": relations.num_groups,
     }
+    if modalities is not None:
+        batch_size, nodes_per_group = relations.padded_shape
+        groups = [modalities] if overlap.ndim == 2 else modalities
+        if isinstance(groups, (str, bytes)) or len(groups) != batch_size:
+            raise ValueError("modalities must contain B aligned sequences")
+        valid_nodes = torch.zeros(
+            batch_size * nodes_per_group, dtype=torch.bool, device=overlap.device
+        )
+        valid_nodes[relations.row_indices] = True
+        names = []
+        for group_index, group in enumerate(groups):
+            valid = valid_nodes.reshape(batch_size, nodes_per_group)[group_index]
+            if isinstance(group, (str, bytes)) or len(group) not in {
+                int(valid.sum()),
+                nodes_per_group,
+            }:
+                raise ValueError("modalities must align with valid or padded rows")
+            selected = (
+                group
+                if len(group) == int(valid.sum())
+                else [name for name, keep in zip(group, valid.tolist()) if keep]
+            )
+            if any(not isinstance(name, str) or not name for name in selected):
+                raise ValueError("modalities must be nonempty strings")
+            names.extend(selected)
+        supervision["modalities"] = tuple(names)
     if include_pair_weights:
         supervision["pair_weights"] = positive_pair_weights(scores, positive_gamma)
     return supervision

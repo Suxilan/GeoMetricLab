@@ -147,7 +147,16 @@ def _pad_subgraphs(
         node_indices[batch_index, :node_count] = node_ids
         overlap[batch_index, :node_count, :node_count] = item["overlap"]
         node_mask[batch_index, :node_count] = True
-        pair_mask[batch_index, :node_count, :node_count] = True
+        observed = item.get("pair_mask")
+        if observed is not None and (
+            not torch.is_tensor(observed)
+            or observed.dtype != torch.bool
+            or observed.shape != (node_count, node_count)
+        ):
+            raise ValueError("Subgraph pair_mask must be bool [N,N]")
+        pair_mask[batch_index, :node_count, :node_count] = (
+            True if observed is None else observed
+        )
         if images is not None:
             images[batch_index, :node_count] = item["images"]
         if pair_weight is not None:
@@ -177,6 +186,7 @@ def _pad_subgraphs(
         pair_mask=pair_mask,
         scene_ids=scene_keys,
         sample_ids=node_indices,
+        modalities=modalities if any(has_metadata) else None,
         pos_th=pos_th,
         neg_th=neg_th,
         exclusive_scenes=exclusive_scenes,

@@ -149,6 +149,9 @@ class University1652SubgraphDataset(SubgraphDataset):
         min_images_per_scene=1,
         identity_namespace="university1652",
         sampling_multiplier=1.0,
+        directed=False,
+        missing_as_unknown=False,
+        weight_field=None,
     ):
         self.dataset_path = Path(dataset_path)
         self.gt_root = (
@@ -176,6 +179,9 @@ class University1652SubgraphDataset(SubgraphDataset):
             min_images_per_scene=min_images_per_scene,
             identity_namespace=identity_namespace,
             modalities=views,
+            directed=directed,
+            missing_as_unknown=missing_as_unknown,
+            weight_field=weight_field,
             sampling_multiplier=sampling_multiplier,
         )
 
@@ -187,7 +193,9 @@ class University1652SubgraphDataset(SubgraphDataset):
         )
         self.scene_graphs = []
         for path in paths:
-            graph = SceneGraph(str(path), image_root=str(self.dataset_path))
+            graph = SceneGraph(
+                str(path), image_root=str(self.dataset_path), **self.graph_options
+            )
             modalities = []
             for name, image_path in zip(graph.image_names, graph.image_paths):
                 relative = Path(name)

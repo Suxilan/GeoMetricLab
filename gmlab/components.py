@@ -86,7 +86,6 @@ _COMPONENTS = {
     "SequentialSampler": "torch.utils.data.SequentialSampler",
     "RandomSampler": "torch.utils.data.RandomSampler",
     "BatchSampler": "torch.utils.data.BatchSampler",
-    "SceneEpochSampler": "gmlab.datasets.utils.sampling.GeoEpochSampler",
     "GeoEpochSampler": "gmlab.datasets.utils.sampling.GeoEpochSampler",
     "PadSubgraphs": "gmlab.datasets.utils.supscene.collate.make_pad_collate",
     "Adam": "torch.optim.Adam",
@@ -95,6 +94,7 @@ _COMPONENTS = {
     "StepLR": "torch.optim.lr_scheduler.StepLR",
     "WarmupCosine": "gmlab.training.optimization.warmup_cosine",
     "EarlyStopping": "pytorch_lightning.callbacks.EarlyStopping",
+    "StopAfterEpoch": "gmlab.training.callbacks.StopAfterEpoch",
     "TensorMonitor": "gmlab.training.observation.TensorMonitor",
     "ValidationMedia": "gmlab.training.callbacks.ValidationMedia",
     "ModalityQuotaSampler": "gmlab.datasets.utils.modality_sampling.ModalityQuotaSampler",
@@ -130,23 +130,11 @@ def resolve_component(name: str) -> Callable:
 
 
 def component_definition(component: Mapping) -> tuple[Callable, dict[str, Any]]:
-    """Resolve a constructor and arguments without constructing its object.
-
-    The type/arguments form is the YAML interface. The explicit
-    module/class/params form is decoded here for existing Python consumers;
-    no caller needs to interpret either form again.
-    """
-    if "type" in component:
-        if {"module", "class", "params"} & component.keys():
-            raise ValueError("Do not mix type/arguments with module/class/params")
-        constructor = resolve_component(component["type"])
-        arguments = {key: value for key, value in component.items() if key != "type"}
-    else:
-        unknown = component.keys() - {"module", "class", "params"}
-        if unknown or not {"module", "class"} <= component.keys():
-            raise ValueError("Expected type and arguments")
-        constructor = resolve_component(component["module"] + "." + component["class"])
-        arguments = dict(component.get("params", {}))
+    """Resolve ``{type: name, **arguments}`` without constructing its object."""
+    if "type" not in component:
+        raise ValueError("Component specification requires a type")
+    constructor = resolve_component(component["type"])
+    arguments = {key: value for key, value in component.items() if key != "type"}
     return constructor, arguments
 
 
@@ -156,8 +144,7 @@ def build_component(component: Any, **injected: Any) -> Any:
     Instances are returned unchanged. Injected arguments (e.g. optimizer params)
     are only accepted for specifications and cannot override configured values.
     YAML uses ``{type: RegisteredName, argument: value}``. External Python paths
-    are also accepted as type names. The earlier module/class/params form remains
-    an explicit low-level construction option. Nested mappings are not guessed
+    are also accepted as type names. Nested mappings are not guessed
     as components; the owning constructor decides which arguments are components.
     """
     if not isinstance(component, Mapping):

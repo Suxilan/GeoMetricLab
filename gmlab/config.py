@@ -357,6 +357,7 @@ def _validate_runtime(runtime: Mapping, initialization: Mapping) -> None:
         "checkpoint",
         "logging",
         "callbacks",
+        "early_stopping",
         "resume",
         "validate_before_fit",
         "test_weights",
@@ -405,6 +406,21 @@ def _validate_runtime(runtime: Mapping, initialization: Mapping) -> None:
         raise ValueError("runtime.final_validation must be scheduled, require or force")
     for index, callback in enumerate(runtime.get("callbacks", [])):
         _validate_component(callback, f"runtime.callbacks[{index}]")
+    early_stopping = runtime.get("early_stopping")
+    if early_stopping is not None:
+        options = _require_mapping(early_stopping, "runtime.early_stopping")
+        if "type" in options:
+            raise ValueError("runtime.early_stopping accepts native options, not type")
+        _validate_component(
+            {"type": "EarlyStopping", **options}, "runtime.early_stopping"
+        )
+        early_stopping_type = resolve_component("EarlyStopping")
+        for callback in runtime.get("callbacks", []):
+            constructor = resolve_component(callback["type"])
+            if isinstance(constructor, type) and issubclass(
+                constructor, early_stopping_type
+            ):
+                raise ValueError("Configure EarlyStopping in one runtime location only")
     logging_options = runtime["logging"]
     allowed_logging = {
         "logger",
@@ -457,9 +473,7 @@ def _validate_loss(specification: Mapping, location: str) -> None:
         for name, specification in loss.get(group, {}).items():
             objective_location = f"{location}.{group}.{name}"
             specification = _require_mapping(specification, objective_location)
-            component_spec = (
-                "type" in specification or {"module", "class"} <= specification.keys()
-            )
+            component_spec = "type" in specification
             if "objective" in specification and not component_spec:
                 unknown = specification.keys() - {"weight", "objective"}
                 if unknown:

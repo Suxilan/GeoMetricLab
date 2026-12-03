@@ -133,7 +133,7 @@ data:
       num_workers: 8
       # null inherits runtime.seed through the native process seed.
       sampler:
-        type: SceneEpochSampler
+        type: GeoEpochSampler
         seed: null
         shuffle: true
       collate_fn:

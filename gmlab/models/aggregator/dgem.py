@@ -15,10 +15,8 @@ class DGeM(AggregatorBase):
     then applies GeM with that p.
 
     Notes:
-        - Keeps the original interface for compatibility.
         - Uses bounded p for stability.
         - GeM core is computed in fp32 by default.
-        - `log_domain` is kept only for config compatibility and is not used.
     """
 
     def __init__(
@@ -29,7 +27,6 @@ class DGeM(AggregatorBase):
         eps: float = 1e-6,
         mode: str = "abs",
         hidden: int = 64,
-        log_domain: bool = True,
     ):
         super().__init__(in_channels=in_channels)
 
@@ -45,7 +42,6 @@ class DGeM(AggregatorBase):
         self.p_max = float(p_max)
         self.eps = float(eps)
         self.mode = mode
-        self.log_domain = bool(log_domain)  # compatibility only
 
         self.p_norm = nn.LayerNorm(in_channels)
         self.p_head = nn.Sequential(

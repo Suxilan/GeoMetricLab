@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytorch_lightning as pl
 import yaml
+from pytorch_lightning.callbacks import EarlyStopping
 
 from .components import build_component
 from .config import read_training_recipe, validate_training_config
@@ -36,6 +37,7 @@ def development_config(config: dict, batches: int) -> dict:
     runtime["test_weights"] = "current"
     runtime["checkpoint"] = {"monitor": None, "save_top_k": 0, "save_last": False}
     runtime["save_rng"] = False
+    runtime["early_stopping"] = None
     runtime["logging"].pop("tracking", None)
     runtime["logging"]["logger"] = False
     return config
@@ -96,6 +98,10 @@ def main() -> None:
         pl.seed_everything(runtime.get("seed", 81), workers=True)
         components = build_training_components(config)
         callbacks = [build_component(value) for value in runtime.get("callbacks", [])]
+        if runtime.get("early_stopping") is not None:
+            if any(isinstance(callback, EarlyStopping) for callback in callbacks):
+                raise ValueError("Configure EarlyStopping in one runtime location only")
+            callbacks.append(EarlyStopping(**runtime["early_stopping"]))
         if runtime.get("save_rng", False):
             callbacks.append(RNGState())
         fit(

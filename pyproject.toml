@@ -25,6 +25,16 @@ runtime = ["pytorch-lightning>=2.6.1,<2.7", "PyYAML>=6,<7", "rich>=13,<16"]
 swanlab = ["swanlab>=0.7.11,<0.11"]
 dev = ["pytest>=8", "build>=1.2", "ruff>=0.9"]
 
+[tool.ruff]
+# Contributors run `ruff check` and `ruff format` on changed sources.
+target-version = "py310"
+line-length = 88
+extend-exclude = ["third_party", "legacy", "notebooks"]
+
+[tool.ruff.lint]
+# Ruff's default correctness rules (pyflakes and core pycodestyle errors).
+select = ["E4", "E7", "E9", "F"]
+
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["gmlab", "gmlab.*"]

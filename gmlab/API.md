@@ -182,6 +182,14 @@ averages parameter gradients. At an exactly zero hinge, PML's zero subgradient
 differs from PyTorch margin_ranking_loss; this boundary is part of its semantics.
 
 
+`PMLObjective` (`gmlab.losses`) evaluates one native PML loss on supervision
+that is already selected: labels, explicit tuples or pair weights. It performs no
+mining and no cross-rank gathering. `MetricObjective` (`gmlab.training`) is the
+training objective: it binds relation GT, prepares local or distributed
+candidates, runs an optional native or relation-aware miner, then executes the
+selected PML loss. Use `PMLObjective` for already prepared inputs or standalone
+use; use `MetricObjective` inside training recipes.
+
 `MetricObjective` prepares candidates and executes the selected PML loss.
 Pair weights and objective weights have different meanings. Supported pair
 weights are finite nonnegative `[N,N]` tensors in local descriptor order;
@@ -228,6 +236,15 @@ and learning-rate scheduler state, is tested; worker prefetch,
 random augmentation state and arbitrary custom sampler state are not guaranteed.
 Other loaders retain their existing checkpoint boundaries. No per-rank RNG
 restoration is implied.
+
+Shared early stopping can be configured as `runtime.early_stopping`, a mapping
+of native Lightning `EarlyStopping` arguments (without `type`). Recipe
+inheritance merges mappings recursively but replaces lists, so this mapping
+inherits independently of `runtime.callbacks`: experiment-specific observers do
+not remove it. Set it to `null` to disable it. Do not also add an
+`EarlyStopping` to `runtime.callbacks`. Patience counts validation checks, not
+epochs. `StopAfterEpoch(epoch)` stops after a completed one-based epoch while
+the learning-rate schedule keeps its configured horizon.
 
 ## Feature extraction and precision
 

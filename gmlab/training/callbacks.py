@@ -462,6 +462,19 @@ def _tracking_identity(trainer):
     return getattr(public, "run_id", None)
 
 
+class StopAfterEpoch(Callback):
+    """Stop after a one-based completed epoch without shortening the LR schedule."""
+
+    def __init__(self, epoch: int) -> None:
+        if type(epoch) is not int or epoch < 1:
+            raise ValueError("StopAfterEpoch requires a positive integer epoch")
+        self.epoch = epoch
+
+    def on_train_epoch_end(self, trainer, pl_module) -> None:
+        if trainer.current_epoch + 1 >= self.epoch:
+            trainer.should_stop = True
+
+
 class FinalValidation(Callback):
     """Force the final training boundary through Lightning's native val loop.
 

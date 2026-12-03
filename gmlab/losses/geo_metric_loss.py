@@ -143,7 +143,7 @@ class GeoMetricLoss(ContextualLoss):
         for name, spec in (specs or {}).items():
             options = dict(spec)
             weights[name] = cls._validate_weight(options.pop("weight"))
-            component_spec = "type" in options or {"module", "class"} <= options.keys()
+            component_spec = "type" in options
             if "objective" in options and not component_spec:
                 objective = options.pop("objective")
                 if options:

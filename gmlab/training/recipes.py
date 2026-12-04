@@ -143,7 +143,9 @@ def freeze_parameters(model: torch.nn.Module, prefixes: list[str]) -> None:
             parameter.requires_grad_(False)
 
 
-RetrievalEvaluation = tuple[int, Callable[[torch.Tensor], dict[str, float]]]
+RetrievalEvaluation = tuple[
+    int, Callable[[torch.Tensor | Mapping[str, torch.Tensor]], dict[str, float]]
+]
 
 
 def retrieval_evaluation(
@@ -151,7 +153,8 @@ def retrieval_evaluation(
 ) -> RetrievalEvaluation:
     """Return (manifest_size, evaluator) for MetricModule.evaluation[stage].
 
-    The callable consumes aligned float embeddings [N,D], where N is the
+    The callable consumes aligned float embeddings [N,D] or a named stream mapping,
+    where N is the
     returned size, and returns macro retrieval percentages/counts. Dataset-level
     eval_meta owns query/gallery positions, GT and self policy. Search options
     cannot override those identities/annotations. No Dataset is read by the

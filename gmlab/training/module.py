@@ -47,7 +47,8 @@ class TrainingSource:
 class EvaluationSource:
     """One retrieval source with its own [0,size) row space and optional adapters.
 
-    evaluator consumes aligned descriptors [size,D] and returns scalar metrics.
+    evaluator consumes aligned descriptors [size,D] or named stream mappings
+    and returns scalar metrics.
     Omitted adapters inherit the module's inference adapters. Source names belong
     to the containing ordered mapping, independently of local sample identities.
     """
@@ -84,7 +85,8 @@ class MetricModule(pl.LightningModule):
 
     batch_adapter returns (model input, criterion keyword arguments, batch info).
     embedding_adapter selects training outputs; inference_embedding_adapter
-    selects a Tensor [N,D] for retrieval (defaults to the training adapter). Criterion returns
+    selects [N,D] or named retrieval streams (defaults to the training adapter).
+    Criterion returns
     a scalar Tensor or a dictionary of scalar Tensors containing ``loss``.
     GeoMetricLoss owns weighting and distributed backward/reporting semantics.
     The criterion call binds Lightning's public tensor gather for components
@@ -454,12 +456,29 @@ class MetricModule(pl.LightningModule):
                 )
             model_output = self(model_inputs)
             embeddings = embedding_adapter(model_output, batch_info)
-        if not torch.is_tensor(embeddings) or embeddings.ndim != 2:
+        streams = embeddings if isinstance(embeddings, Mapping) else {"": embeddings}
+        if not streams or any(
+            not isinstance(name, str)
+            or (isinstance(embeddings, Mapping) and not name)
+            or not torch.is_tensor(value)
+            or value.ndim != 2
+            or not value.is_floating_point()
+            or not torch.isfinite(value).all()
+            or len(value) != batch_info["num_images"]
+            for name, value in streams.items()
+        ):
             raise ValueError(
-                "Inference adapter must select one Tensor [N,D] retrieval head"
+                "Inference adapter must select finite floating [N,D] streams"
             )
-        self.inference_execution["output_dtype"] = str(embeddings.dtype)
-        return {"embeddings": embeddings.detach(), "index": batch_info["index"]}
+        if isinstance(embeddings, Mapping):
+            self.inference_execution["output_dtype"] = {
+                name: str(value.dtype) for name, value in streams.items()
+            }
+            detached = {name: value.detach() for name, value in streams.items()}
+        else:
+            self.inference_execution["output_dtype"] = str(embeddings.dtype)
+            detached = embeddings.detach()
+        return {"embeddings": detached, "index": batch_info["index"]}
 
     def training_step(self, batch: Any, batch_idx: int) -> torch.Tensor:
         """Execute one validated source and count its completed forward step."""
@@ -534,7 +553,12 @@ class MetricModule(pl.LightningModule):
             output = self._predict_batch(batch, sources[name], full_precision=True)
             self._source_execution[stage][name] = dict(self.inference_execution)
             self._records[stage][name].append(
-                (output["index"].detach().cpu(), output["embeddings"].cpu())
+                (
+                    output["index"].detach().cpu(),
+                    apply_to_collection(
+                        output["embeddings"], torch.Tensor, lambda value: value.cpu()
+                    ),
+                )
             )
             return output
         except Exception:

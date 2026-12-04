@@ -8,7 +8,9 @@ import torch
 from .search import exact_search_chunks
 
 
-def retrieve_chunks(queries, gallery, *, k, reranking=None, **search_options):
+def retrieve_chunks(
+    queries, gallery, *, k, reranking=None, return_scores=False, **search_options
+):
     """Yield (query offset, CPU int64 gallery positions [B,min(k,G)]).
 
     Inputs are global descriptors [Q,D]/[G,D] from a live model or a cache.
@@ -17,6 +19,8 @@ def retrieve_chunks(queries, gallery, *, k, reranking=None, **search_options):
     search is chunked. No GT, cache writes, identity inference or self exclusion
     occurs here. Transductive methods depend on the supplied query population.
     Search options are those of exact_search_chunks; k is clamped to G.
+    return_scores=True yields (offset, positions, scores) instead; scores are
+    cosine similarities or negative Euclidean distances after any refinement.
     """
     if type(k) is not int or k < 1:
         raise ValueError("k must be a positive integer")
@@ -33,9 +37,26 @@ def retrieve_chunks(queries, gallery, *, k, reranking=None, **search_options):
         queries, gallery = apply_reranking(
             options.pop("method"), queries, gallery, **options
         )
-    yield from exact_search_chunks(
+    if return_scores:
+        from torch.nn import functional as F
+
+        score_queries, score_gallery = queries.float(), gallery.float()
+        if search_options.get("metric", "cosine") == "cosine":
+            score_queries = F.normalize(score_queries, dim=-1)
+            score_gallery = F.normalize(score_gallery, dim=-1)
+    for start, rows in exact_search_chunks(
         queries, gallery, k=min(k, len(gallery)), **search_options
-    )
+    ):
+        if not return_scores:
+            yield start, rows
+            continue
+        batch = score_queries[start : start + len(rows)]
+        scores = (
+            batch @ score_gallery.T
+            if search_options.get("metric", "cosine") == "cosine"
+            else -torch.cdist(batch, score_gallery)
+        )
+        yield start, rows, scores.gather(1, rows.to(scores.device)).cpu()
 
 
 def retrieve(queries, gallery, *, k=10, reranking=None, **search_options):
@@ -271,3 +292,74 @@ def fit_kmeans(
     if centers.shape[0] != num_clusters:
         raise ValueError("KMeans returned an unexpected center count")
     return np.ascontiguousarray(centers)
+
+
+def rank_score_chunks(
+    scores, *, k, tie_break="native", chunk_size=128, return_scores=False
+):
+    """Rank a finite dense [Q,G] similarity matrix; larger values are better."""
+    scores = torch.as_tensor(scores).detach().float()
+    if scores.ndim != 2 or not torch.isfinite(scores).all() or not scores.shape[1]:
+        raise ValueError("Expected finite scores [Q,G]")
+    if type(k) is not int or k < 1 or type(chunk_size) is not int or chunk_size < 1:
+        raise ValueError("k and chunk_size must be positive integers")
+    if tie_break not in {"native", "torch", "index"}:
+        raise ValueError("Unknown score tie policy")
+    for start in range(0, len(scores), chunk_size):
+        batch = scores[start : start + chunk_size]
+        width = min(k, scores.shape[1])
+        rows = (
+            batch.argsort(dim=1, descending=True, stable=True)[:, :width]
+            if tie_break == "index"
+            else batch.topk(width, dim=1).indices
+        )
+        if return_scores:
+            yield start, rows.cpu(), batch.gather(1, rows).cpu()
+        else:
+            yield start, rows.cpu()
+
+
+def export_topk(path, *, query_indices, gallery_indices, topk_indices, topk_scores):
+    """Save NPZ ranked gallery positions and scores with manifest identity vectors.
+
+    query_indices [Q] and gallery_indices [G] address the source manifest.
+    topk_indices [Q,K] are positions into gallery_indices, not manifest IDs.
+    Scores [Q,K] must be finite and descending. Self-exclusion belongs to the
+    caller's protocol. The helper exports supplied results without new search.
+    """
+
+    def integer_array(values, name, ndim):
+        values = np.asarray(torch.as_tensor(values).detach().cpu())
+        if values.ndim != ndim or values.dtype.kind not in "iu" or (values < 0).any():
+            raise ValueError(f"{name} must be nonnegative integer data")
+        if values.size and int(values.max()) > np.iinfo(np.int64).max:
+            raise ValueError(f"{name} must fit signed int64")
+        return values.astype(np.int64)
+
+    queries = integer_array(query_indices, "query_indices", 1)
+    gallery = integer_array(gallery_indices, "gallery_indices", 1)
+    indices = integer_array(topk_indices, "topk_indices", 2)
+    scores = np.asarray(torch.as_tensor(topk_scores).detach().cpu(), dtype=np.float32)
+    if (
+        not len(queries)
+        or not len(gallery)
+        or indices.shape[0] != len(queries)
+        or not indices.shape[1]
+        or scores.shape != indices.shape
+        or (indices >= len(gallery)).any()
+        or not np.isfinite(scores).all()
+        or (np.diff(scores, axis=1) > 0).any()
+        or len(np.unique(queries)) != len(queries)
+        or len(np.unique(gallery)) != len(gallery)
+        or any(len(np.unique(row)) != len(row) for row in indices)
+    ):
+        raise ValueError("Invalid Top-K identities, positions or descending scores")
+    # An explicit file handle preserves the caller's exact output filename.
+    with open(path, "wb") as output:
+        np.savez(
+            output,
+            query_indices=queries,
+            gallery_indices=gallery,
+            topk_indices=indices,
+            topk_scores=scores,
+        )

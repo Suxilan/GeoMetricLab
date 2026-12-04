@@ -647,3 +647,71 @@ raw gradients are world-size times the single-global-batch slice. DDP's paramete
 averaging cancels that replication; model and loss parameter gradients match the
 single-process global objective. Unequal/empty local row counts are supported.
 This CPU/gloo evidence does not replace GPU/NCCL/AMP acceptance at standard scale.
+
+### Multi-stream retrieval and auxiliary propagation
+
+`GeoPipeline(retrieval_outputs=["q", "k"])` selects a mapping of finite floating
+`[N,D]` descriptors in input row order. The option is mutually exclusive with
+`retrieval_output`; stream names are unique. `MultimodalPipeline` inherits the
+same output selection. Each stream can have its own descriptor width, although
+query/gallery roles compared by retrieval must use compatible dimensions.
+`inference_identity` includes the selected streams; omitting the new option
+retains the existing single-stream identity. The existing explicit feature-stream
+export interface remains independent of retrieval selection.
+
+`MetricModule` predict/test/validation and `evaluate_records` accept either one
+Tensor or named streams. CPU validation records retain manifest indices and align
+all streams independently, including distributed sampler duplicates. Every record
+must declare the same stream names; missing rows, inconsistent duplicate features
+and mixed schemas fail on every rank. Named evaluation sources can share the same
+model and dataset while declaring different stream selections or fusion options.
+
+`evaluate_retrieval(embeddings, query_stream="q", gallery_stream="k", ...)`
+compares those streams from a manifest-aligned mapping. Tensor inputs retain the
+single-stream protocol and reject query/gallery stream selectors. Query/gallery
+indices address manifest rows; GT still addresses gallery positions. Retrieval
+uses cosine similarity or negative Euclidean distance, with the established
+normalization, tie and chunk policies. `percent_k_values=[1.0]` adds `R@1%` and
+`CMC@1%` at `max(1, ceil(0.01 * G))`, where G is the declared gallery size.
+As before, R is positive coverage and CMC is any-positive hit rate; they need
+not be equal with multiple positives. Standard metrics remain percentages.
+
+`extra_metrics` accepts a sequence or named mapping of callbacks. Each receives
+`RetrievalContext` and returns a mapping of distinct finite scalar metrics. Names
+cannot overwrite standard metrics or another callback's results. The context has
+CPU `query_indices`, `gallery_indices`, `positive_sets`, per-query `rankings` and
+matching `scores`, plus optional caller `metric_metadata`. Rankings use gallery
+positions after self exclusion. Empty-GT query rows are retained in the context;
+callbacks choose their own validity policy. Custom units are not rescaled.
+Enabling this hook collects O(Q*K) ranked indices/scores, including the full
+ranking when `full_ranking=True`; the default path does not collect that context.
+
+`retrieve_chunks(..., return_scores=True)` yields `(offset, positions, scores)`;
+the existing default remains `(offset, positions)`. Scores correspond to the
+refined descriptors if reranking was enabled. `export_topk(path, query_indices=...,
+gallery_indices=..., topk_indices=..., topk_scores=...)` writes these four arrays
+to NPZ without a new search. `topk_indices [Q,K]` contains gallery positions;
+`gallery_indices[topk_indices]` recovers manifest rows. Scores are finite,
+descending, higher-is-better values (cosine or negative Euclidean distance).
+The caller owns self exclusion and export filename selection.
+
+`aux_indices`, `aux_query_stream` and `aux_gallery_stream` declare an aligned
+auxiliary pool. Auxiliary stream selectors default to the direct query/gallery
+selectors. `bridge=None` evaluates direct retrieval even if auxiliary metadata is
+present. A bridge mapping configures `mode: score` or `mode: feature`, `top_k`,
+`temperature` and `alpha`. The built-in strategy takes top-K query-to-auxiliary
+neighbors, softmaxes their affinities divided by temperature, then propagates
+auxiliary-query descriptors toward gallery descriptors. Score mode combines
+`(1-alpha)*S_QG + alpha*W_QA*S_AG`; feature mode normalizes
+`(1-alpha)*q + alpha*W_QA*q_aux` before the ordinary search. `alpha=0` retains the
+direct descriptors exactly. No GT or concrete modality names affect fusion.
+
+A custom bridge callable receives `(queries, gallery, aux_query, aux_gallery,
+metric=...)` and returns either a finite `[Q,G]` score matrix (larger is better)
+or a pair of descriptor tensors preserving query/gallery row order. Score-mode
+rankings use PyTorch with the declared tie policy; descriptor outputs use the
+normal exact-search backend. Bridge and descriptor reranking cannot be enabled
+simultaneously, avoiding an implicit ordering of the two transformations.
+The built-in bridge is an opt-in dense reference: affinity, auxiliary/gallery
+and query/gallery matrices scale with pool sizes. It does not change the default
+chunked direct-search memory contract or claim large-gallery throughput.

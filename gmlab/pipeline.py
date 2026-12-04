@@ -6,7 +6,7 @@ model, loss, cache or Trainer implementations.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from functools import partial
 
 import torch
@@ -119,6 +119,7 @@ class GeoPipeline(Pipeline):
         supervision: str = "labels",
         training_output: str = "descriptor",
         retrieval_output: str | None = None,
+        retrieval_outputs: Sequence[str] | None = None,
     ):
         if supervision not in {"labels", "relations", "named"}:
             raise ValueError("pipeline.supervision must be labels, relations or named")
@@ -128,6 +129,26 @@ class GeoPipeline(Pipeline):
             not isinstance(retrieval_output, str) or not retrieval_output.strip()
         ):
             raise ValueError("pipeline.retrieval_output must be a nonempty output name")
+        if retrieval_outputs is not None:
+            if retrieval_output is not None:
+                raise ValueError(
+                    "retrieval_output and retrieval_outputs are mutually exclusive"
+                )
+            if (
+                isinstance(retrieval_outputs, (str, bytes))
+                or not isinstance(retrieval_outputs, Sequence)
+                or not retrieval_outputs
+                or any(
+                    not isinstance(name, str) or not name.strip()
+                    for name in retrieval_outputs
+                )
+                or len(set(retrieval_outputs)) != len(retrieval_outputs)
+            ):
+                raise ValueError(
+                    "retrieval_outputs requires unique nonempty stream names"
+                )
+            retrieval_outputs = tuple(retrieval_outputs)
+        self.retrieval_outputs = retrieval_outputs
         self.supervision = supervision
         self.training_output = training_output
         self.retrieval_output = retrieval_output
@@ -137,6 +158,9 @@ class GeoPipeline(Pipeline):
             "training_output": training_output,
             "retrieval_output": retrieval_output,
         }
+
+        if retrieval_outputs is not None:
+            self._specification["retrieval_outputs"] = list(retrieval_outputs)
 
     def configuration(self):
         """Return constructor options for source-local routing without mutation.
@@ -167,7 +191,11 @@ class GeoPipeline(Pipeline):
             )
 
     def validate_inference(self):
-        if self.training_output == "named" and self.retrieval_output is None:
+        if (
+            self.training_output == "named"
+            and self.retrieval_output is None
+            and self.retrieval_outputs is None
+        ):
             raise ValueError(
                 "Named outputs require pipeline.retrieval_output for inference"
             )
@@ -229,8 +257,21 @@ class GeoPipeline(Pipeline):
         return selector(output, batch_info)
 
     def select_inference(self, output, batch_info):
-        """Select exactly one retrieval descriptor space for both live and cache use."""
+        """Select declared retrieval descriptor streams in the valid input row order."""
         self.validate_inference()
+        if self.retrieval_outputs is not None:
+            if (
+                not isinstance(output, Mapping)
+                or set(self.retrieval_outputs) - output.keys()
+            ):
+                raise ValueError("Missing declared retrieval streams")
+            selected = {}
+            for name in self.retrieval_outputs:
+                value = adapters.tensor_embeddings(output[name], batch_info)
+                if not value.is_floating_point() or not torch.isfinite(value).all():
+                    raise ValueError("Retrieval streams must be finite floating [N,D]")
+                selected[name] = value
+            return selected
         if self.retrieval_output is not None:
             if not isinstance(output, Mapping) or self.retrieval_output not in output:
                 raise ValueError(
@@ -245,10 +286,13 @@ class GeoPipeline(Pipeline):
         Subclasses adding inference settings must extend this mapping. Training
         supervision does not affect feature calculation and is deliberately absent.
         """
-        return {
+        identity = {
             "input_layout": self.input_layout,
             "retrieval_output": self.retrieval_output,
         }
+        if self.retrieval_outputs is not None:
+            identity["retrieval_outputs"] = list(self.retrieval_outputs)
+        return identity
 
     def select_streams(self, output, batch_info):
         """Export explicitly declared named streams without changing their rows."""

@@ -1,5 +1,6 @@
 """Independent evaluation/extraction; no training Dataset/loss/optimizer built."""
 
+import copy
 import argparse
 import json
 from pathlib import Path
@@ -65,21 +66,56 @@ def _extract_evaluation_features(
             input_root = os.path.commonpath(
                 [str(Path(path).absolute().parent) for path in dataset.paths]
             )
-        result = predict_extraction(
-            model=module.model,
-            model_config=config["model"],
-            loader=loader,
-            trainer=trainer,
-            input_root=input_root,
-            data_name=split,
-            method_name=type(module.model).__name__.lower(),
-            embedding_adapter=module.inference_embedding_adapter,
-            batch_adapter=module.inference_batch_adapter,
-            output=output.with_suffix(".h5"),
-            provenance={"checkpoint_sha256": checkpoint_sha256},
-            **module.inference_options,
-        )
-        artifact = result["streams"]["global"]
+        pipeline = resolve_pipeline_route(config)
+        names = None if pipeline is None else pipeline.retrieval_outputs
+
+        def export(adapter, destination, stream_name=None):
+            return predict_extraction(
+                model=module.model,
+                model_config=config["model"],
+                loader=loader,
+                trainer=trainer,
+                input_root=input_root,
+                data_name=split,
+                method_name=type(module.model).__name__.lower(),
+                embedding_adapter=adapter,
+                batch_adapter=module.inference_batch_adapter,
+                output=destination,
+                output_space=None
+                if stream_name is None
+                else {
+                    "layout": "global",
+                    "stream": stream_name,
+                },
+                provenance={"checkpoint_sha256": checkpoint_sha256},
+                **module.inference_options,
+            )["streams"]["global"]
+
+        if names is None:
+            artifact = export(
+                module.inference_embedding_adapter, output.with_suffix(".h5")
+            )
+        else:
+            streams = {}
+            for name in names:
+                # Retain source-local pipeline identity and grouped input semantics.
+                selector = copy.copy(pipeline)
+                selector.retrieval_outputs = None
+                selector.retrieval_output = name
+                # Do not interpolate arbitrary stream names into filesystem paths.
+                destination = (
+                    output.parent
+                    / (output.name + ".streams")
+                    / f"stream-{len(streams)}"
+                    / "features.h5"
+                )
+                streams[name] = export(selector.select_inference, destination, name)
+            artifact = {
+                "streams": streams,
+                "execution": {
+                    "numeric": next(iter(streams.values()))["execution"]["numeric"]
+                },
+            }
     return artifact
 
 

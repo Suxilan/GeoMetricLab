@@ -86,6 +86,7 @@
 !/config/gmlab/relation/base.yaml
 !/config/gmlab/relation/gl3d_supscene_peft_dinov2_scpp.yaml
 !/config/gmlab/relation/u1652_global_circleloss_a6k.yaml
+!/config/gmlab/relation/directed_dual_salad.yaml
 !/config/gmlab/multimodal/
 /config/gmlab/multimodal/*
 !/config/gmlab/multimodal/README.md

@@ -10,6 +10,7 @@ include config/gmlab/relation/README.md
 include config/gmlab/relation/base.yaml
 include config/gmlab/relation/gl3d_supscene_peft_dinov2_scpp.yaml
 include config/gmlab/relation/u1652_global_circleloss_a6k.yaml
+include config/gmlab/relation/directed_dual_salad.yaml
 include config/gmlab/multimodal/README.md
 include config/gmlab/multimodal/base.yaml
 include config/gmlab/multimodal/u1652_multimodal.yaml

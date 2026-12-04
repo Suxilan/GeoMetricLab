@@ -703,8 +703,9 @@ present. A bridge mapping configures `mode: score` or `mode: feature`, `top_k`,
 neighbors, softmaxes their affinities divided by temperature, then propagates
 auxiliary-query descriptors toward gallery descriptors. Score mode combines
 `(1-alpha)*S_QG + alpha*W_QA*S_AG`; feature mode normalizes
-`(1-alpha)*q + alpha*W_QA*q_aux` before the ordinary search. `alpha=0` retains the
-direct descriptors exactly. No GT or concrete modality names affect fusion.
+`(1-alpha)*q + alpha*W_QA*q_aux` before the ordinary search. `alpha=0` returns direct scores in score mode or direct descriptors in feature
+mode; cosine descriptors are normalized, while L2 retains their scale. L2
+feature fusion also preserves the fused descriptor scale. No GT or concrete modality names affect fusion.
 
 A custom bridge callable receives `(queries, gallery, aux_query, aux_gallery,
 metric=...)` and returns either a finite `[Q,G]` score matrix (larger is better)
@@ -715,3 +716,53 @@ simultaneously, avoiding an implicit ordering of the two transformations.
 The built-in bridge is an opt-in dense reference: affinity, auxiliary/gallery
 and query/gallery matrices scale with pool sizes. It does not change the default
 chunked direct-search memory contract or claim large-gallery throughput.
+
+
+The public `config/gmlab/relation/directed_dual_salad.yaml` reference composes
+PEFT DINOv3, independent SALAD q/k heads and the directed objective. Its patch-map
+adapter uses SALAD's patch-GAP global-token fallback explicitly. See the relation
+recipe README for external annotation/weight prerequisites and named bridge
+validation sources; the CPU synthetic wiring test is separate from that GPU/AMP
+reference configuration.
+
+### Offline dual-stream convenience paths
+
+`gmlab.evaluate --extract` also supports `pipeline.retrieval_outputs` without an
+`artifacts` section. It exports each selected global stream using the existing
+verified producer into `<output-name>.streams/stream-<ordinal>/features.h5`, with separate
+sidecars and a top-level `streams` mapping in the requested JSON record. Selection,
+model state, input adapter, preprocessing and numeric execution remain recorded.
+No descriptor width, normalization or whitening setting is guessed. This bounded
+convenience path repeats model inference for each stream; use explicit
+`artifacts.streams` for a single shared forward with declared shapes/semantics.
+Single-stream extraction retains its existing filename and record structure.
+
+`tools/retrieval/retrieve.py` accepts `--aux-record`, `--aux-query-stream`,
+`--aux-gallery-stream` and `--export-topk`. Configure `bridge` in the same YAML as
+`search` (mode, top_k, temperature, alpha). Auxiliary stream names default to the
+query/gallery stream names. Both auxiliary streams must have identical ordered
+image names. Input records are verified by the public feature reader; bridge math
+is the same `bridge_retrieval` function used in live evaluation. Auxiliary options
+without bridge configuration and bridge combined with reranking are rejected.
+
+For example, using three independent multi-stream extraction records:
+
+```bash
+python tools/retrieval/retrieve.py \
+  --query-record query.json --query-stream q \
+  --gallery-record gallery.json --gallery-stream k \
+  --aux-record auxiliary.json --aux-query-stream q --aux-gallery-stream k \
+  --config bridge.yaml --topk 20 --output ranked.jsonl --export-topk ranked.npz
+```
+
+```yaml
+search: {metric: cosine, tie_break: index, chunk_size: 128}
+bridge: {mode: score, top_k: 10, temperature: 0.1, alpha: 0.5}
+```
+
+The JSONL metadata includes both verified auxiliary stream records when enabled.
+NPZ query/gallery indices address their respective input record row spaces;
+`topk_indices` are gallery positions, and matching scores are higher-is-better.
+Image names remain in JSONL. Pools are explicit: no GT or self-exclusion policy is
+inferred from names. Export retains O(Q*K) results; the bridge remains a dense
+reference implementation. The default two-record JSONL retrieval path is unchanged.

@@ -19,6 +19,7 @@ def make_pad_collate(
     exclusive_scenes: bool | None = None,
     include_pair_weights: bool = False,
     positive_gamma: float = 2.0,
+    score_view: str = "directed",
 ) -> Callable:
     """Return a picklable collate callable for variable-size scene subgraphs.
 
@@ -40,9 +41,12 @@ def make_pad_collate(
         exclusive_scenes=exclusive_scenes,
         include_pair_weights=include_pair_weights,
         positive_gamma=positive_gamma,
+        score_view=score_view,
     )
     collate.batch_format = "subgraphs"
     collate.relation_options = {"pos_th": pos_th, "neg_th": neg_th}
+    if score_view != "directed":
+        collate.relation_options["score_view"] = score_view
     return collate
 
 
@@ -55,6 +59,7 @@ def _pad_subgraphs(
     exclusive_scenes: bool | None,
     include_pair_weights: bool,
     positive_gamma: float,
+    score_view: str,
 ) -> dict[str, Any]:
     if not batch:
         raise ValueError("Cannot collate an empty subgraph batch")
@@ -98,6 +103,14 @@ def _pad_subgraphs(
     node_mask = torch.zeros(batch_size, max_nodes, dtype=torch.bool)
     node_indices = torch.full((batch_size, max_nodes), -1, dtype=torch.long)
     pair_mask = torch.zeros(batch_size, max_nodes, max_nodes, dtype=torch.bool)
+    label_presence = ["labels" in item for item in batch]
+    if any(label_presence) and not all(label_presence):
+        raise ValueError("Subgraphs must consistently provide independent labels")
+    labels = (
+        torch.full((batch_size, max_nodes), -1, dtype=torch.long)
+        if all(label_presence)
+        else None
+    )
     pair_weight = None
     if diag_weight is not None:
         pair_weight = torch.ones(batch_size, max_nodes, max_nodes)
@@ -144,6 +157,13 @@ def _pad_subgraphs(
             sample_ids.append(identities)
             modalities.append(names)
             row_positions.append(positions)
+        if labels is not None:
+            values = integer_tensor(item["labels"], name="labels")
+            if values.ndim == 0:
+                values = values.expand(node_count)
+            if values.shape != (node_count,):
+                raise ValueError("Subgraph labels must be scalar or aligned [N]")
+            labels[batch_index, :node_count] = values
         node_indices[batch_index, :node_count] = node_ids
         overlap[batch_index, :node_count, :node_count] = item["overlap"]
         node_mask[batch_index, :node_count] = True
@@ -187,11 +207,13 @@ def _pad_subgraphs(
         scene_ids=scene_keys,
         sample_ids=node_indices,
         modalities=modalities if any(has_metadata) else None,
+        labels=labels,
         pos_th=pos_th,
         neg_th=neg_th,
         exclusive_scenes=exclusive_scenes,
         include_pair_weights=include_pair_weights,
         positive_gamma=positive_gamma,
+        score_view=score_view,
     )
     sources = {item.get("gt_source") for item in batch}
     if len(sources) != 1:
@@ -201,5 +223,6 @@ def _pad_subgraphs(
         supervision = result["supervision"]
         supervision["relations"] = supervision["relations"]._replace(
             source=(source, pos_th, neg_th)
+            + ((score_view,) if score_view != "directed" else ())
         )
     return result

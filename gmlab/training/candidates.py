@@ -28,6 +28,7 @@ class RelationBatch(NamedTuple):
     references: torch.Tensor | None = None
     scores: torch.Tensor | None = None
     modalities: tuple[str, ...] | None = None
+    labels: torch.Tensor | None = None
 
 
 class RelationReferences(NamedTuple):
@@ -140,4 +141,46 @@ def apply_candidate_policy(
         scores = scores.masked_fill(~known | (negative & ~batch.known), 0)
     return batch._replace(
         positive=positive, negative=negative, known=known, scores=scores
+    )
+
+
+def validate_modality_pairs(pairs):
+    """Normalize optional ordered opaque src->dst eligibility names."""
+    if pairs is None:
+        return None
+    if isinstance(pairs, (str, bytes)) or not pairs:
+        raise ValueError("modality_pairs must be a nonempty sequence")
+    values = tuple(pairs)
+    if any(
+        not isinstance(value, str)
+        or len(value.split("->")) != 2
+        or not all(value.split("->"))
+        for value in values
+    ) or len(set(values)) != len(values):
+        raise ValueError("modality_pairs must contain unique src->dst names")
+    return values
+
+
+def filter_modality_pairs(batch, pairs):
+    """Apply objective eligibility after global GT and identity resolution."""
+    if pairs is None:
+        return batch
+    if batch.modalities is None:
+        raise ValueError("modality_pairs requires aligned modality names")
+    names = batch.modalities
+    eligible = torch.zeros_like(batch.known)
+    for pair in pairs:
+        source, target = pair.split("->")
+        rows = torch.tensor(
+            [name == source for name in names], device=eligible.device, dtype=torch.bool
+        )
+        cols = torch.tensor(
+            [name == target for name in names], device=eligible.device, dtype=torch.bool
+        )
+        eligible |= rows[:, None] & cols[None, :]
+    return batch._replace(
+        positive=batch.positive & eligible,
+        negative=batch.negative & eligible,
+        known=batch.known & eligible,
+        scores=None if batch.scores is None else batch.scores.masked_fill(~eligible, 0),
     )

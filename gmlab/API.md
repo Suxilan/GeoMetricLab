@@ -774,3 +774,121 @@ Temporary guidance memory is O(E + N + C), for graph edges E, nodes N and curren
 modality candidates C. The dataset materializes dense GT only after selecting the
 subgraph. Known-zero missing edges under the legacy policy and unknown missing
 edges under the directed policy retain their distinct threshold semantics.
+
+
+### Independent ID and partially observed relation supervision
+
+`prepare_relation_supervision(..., labels=...)` accepts integer labels in `[B]`
+(group labels) or `[B*N]` padded row order. It returns aligned valid-row `labels`,
+`scene_ids` and `sample_ids` as separate top-level fields. `relations` remains
+binary/identity metadata; `scores` and `modalities` remain top-level fields.
+`PadSubgraphs` also accepts optional item `labels` (scalar group ID or `[N]`
+per-image IDs), validates consistent presence, and aligns them through padding.
+Bind these independent fields to separate objectives with `BoundObjective`.
+Neither ID equality nor a missing graph annotation fills another GT's values.
+
+`SceneRelations(..., node_maps={scene_id: {sample_id: graph_node_id}})` maps stable
+physical sample IDs into an incomplete graph. Missing entries or `-1` mean
+unannotated images, whose incident within-scene relations remain unknown. Valid
+node mappings must be injective. Every graph scene must be declared; additional
+scenes can be declared with `{}` to retain images from scenes without graph GT.
+An undeclared scene still raises. Physical identities never change when mapping
+into GT. Mapping identity participates in resolver provenance and cross-rank
+consistency checks; it does not alter collate-compatible source keys. Collections preserve
+child mappings (including explicitly declared unannotated scenes), reject shared
+scene mapping conflicts, and propagate the selected score view.
+
+`score_view="symmetric_max"` is available in `prepare_relation_supervision`,
+`PadSubgraphs`/`make_pad_collate`, and dataset `relation_resolver`. At each originally
+known position it uses the maximum of the observed forward/reverse values. An
+unknown reverse edge stays unknown; the transform does not add supervision.
+`raw_scores` preserves original values in prepared supervision. Use the same view
+for collate and its authoritative resolver; the source key distinguishes views.
+The graph and sampler stay unchanged, allowing the same sampled images across
+supervision-view comparisons.
+
+`MetricObjective("CircleLoss", modality_pairs=["m1->m2", "m2->m1"])` accepts
+aligned `query/key [M,D]`, `labels [M]`, optional `scene_ids/sample_ids [M]`, and
+`modalities` of length M. It uses PML's native label-pair construction, native loss
+and common candidate gather/miner path. Nonnegative equal labels give positives;
+different nonnegative labels give negatives; negative labels are ignored in this
+explicit ID-candidate adapter. Self rows and repeated physical images are excluded.
+Supply both physical identity vectors to exclude duplicates across rows/ranks.
+`labels_scope="rank"` keeps IDs rank-local; `"global"` compares IDs across ranks.
+The original single-stream labels path retains native PML semantics. Explicit
+ID candidates cannot be mixed with relation GT or explicit tuples in one call;
+class-only objectives without pair-candidate support reject this adapter.
+`modality_pairs` is also available on `DirectedRelationObjective`. Omitted pairs
+are excluded after GT lookup and identity policy; omitted configuration keeps all
+pairs. Candidate eligibility does not reinterpret GT.
+
+### Ordered-pair sigmoid calibration
+
+`SoftSigmoidLoss(pair_calibration=...)` optionally replaces shared scale/bias with
+independent ordered-pair parameters. For example:
+
+```yaml
+type: SoftSigmoidLoss
+reduction: per_modality_pair
+pair_calibration:
+  m1->m2: {init_logit_scale: 10, init_logit_bias: -10}
+  m2->m1: {init_logit_scale: 8, init_logit_bias: -8, learnable_bias: false}
+modality_pair_weights: {m1->m2: 1, m2->m1: 0.5}
+```
+
+Each entry accepts `init_logit_scale`, `init_logit_bias`, `learnable_scale`, and
+`learnable_bias`; omitted settings inherit constructor defaults. Calibration
+settings do not filter candidates. Every active known pair must have
+an explicit calibration entry; missing entries raise. Explicit positive modality
+weights without matching calibration entries are rejected at construction.
+Use `modality_pair_weights` or objective `modality_pairs` to select eligible pairs.
+For ordered group g, logits are
+`exp(clamp(log_scale_g, max=log(max_logit_scale))) * cosine(q_i,k_j) + bias_g`.
+The scale is an inverse temperature multiplier. Computation remains FP32 under
+AMP. Parameters for absent groups receive connected zero gradients, including
+entirely empty supervision; reports expose `logit_scale/<pair>` and
+`logit_bias/<pair>`. State ordering is deterministic across ranks/checkpoints.
+
+For `per_modality_pair`, let `a_ij` be explicit sample/pair weights and `w_g` the
+modality-pair weight. Each active group has
+`L_g = sum(a_ij * BCE_ij) / sum(a_ij)` over known eligible positive-weight pairs.
+The result is `sum(w_g * L_g) / sum(w_g)` over nonempty groups. Thus modality
+weights enter the outer group mean once. `mean` instead averages all pairs with
+`a_ij*w_g`; `per_row` averages nonempty weighted row means;
+`pos_neg_balanced` averages nonempty target partitions. Objective weights still
+belong to `GeoMetricLoss`. Training wrappers share candidate preparation and can
+inject another soft-loss module without changing data or communication.
+
+### Model composition and observed-relation diagnostics
+
+Existing `GeoEncoder`, `NamedBranches` and `ModalityEncoder` can compose one
+aggregator per modality followed by configurable q/k endpoints. Put the aggregator
+in the branch encoder, use `descriptor_features` as its adapter, and put endpoints
+in branch heads. Shared encoder computation is cached within that forward.
+`Affine(initialization="identity")` initializes a square native Linear to identity
+and its bias to zero. Endpoints may use other registered heads; no width, rank,
+parameter-count or architecture constraint is imposed by the infra.
+
+`gmlab.evaluation.evaluate_relation_ranking` consumes ranked gallery positions and
+model scores plus original `targets/known [Q,G]`. Optional `candidate_mask`
+declares the diagnostic pool independently of GT. It reports annotation coverage,
+retrieved known fractions, and conditional `known_NDCG@K`: unknown results are
+filtered before discounting, and ideal gain uses all known eligible candidates.
+Queries with zero ideal gain are omitted and counted. These are conditional
+annotation diagnostics, not full-GT retrieval estimates. Per-query records retain
+names, model scores, known flags and raw relevance (`None` when unknown).
+`require_fully_known=True` rejects pools with unknown eligible pairs. Callers own
+pool/index assembly and must pass original annotations before symmetrization or
+policy negatives. Retrieval and bridge ranking remain driven only by model scores.
+
+### SwanLab namespace compatibility
+
+`create_swanlab_logger` uses SwanLab's official integration when it subclasses the
+active `pytorch_lightning` Logger. If that integration is absent or uses the
+separate `lightning.pytorch` namespace, a small SDK adapter binds SwanLab to the
+active Logger interface. It forwards the existing SwanLab init options and logs
+hyperparameters, scalars and images through the public SDK. It does not switch
+backends or require a second Lightning installation. Normal `runtime.fit` owns
+run finalization, including checkpoint/resume; `mode="offline"` can verify this
+same logging path without online uploads. Runtime development mode still disables
+logging and therefore does not validate this integration.

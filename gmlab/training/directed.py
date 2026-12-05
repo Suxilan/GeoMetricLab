@@ -14,6 +14,7 @@ from ..losses.soft_sigmoid import (
 )
 from ..utils.distributed import check_rank_consistency
 from .collectives import CandidateCollectives
+from .candidates import validate_modality_pairs
 from .metric import validate_metric_inputs
 from .relations import bind_relation_resolver, prepare_relation_candidates
 
@@ -37,6 +38,7 @@ class DirectedRelationObjective(ContextualLoss):
         distributed=True,
         modality_pair_weights=None,
         default_pair_weight=None,
+        modality_pairs=None,
     ):
         super().__init__()
         if type(distributed) is not bool:
@@ -51,6 +53,7 @@ class DirectedRelationObjective(ContextualLoss):
                 "Configure modality pair weights on the wrapper or loss, not both"
             )
         self.distributed = distributed
+        self.modality_pairs = validate_modality_pairs(modality_pairs)
         self.relation_resolvers = {}
         self.modality_pair_weights = (
             None if modality_pair_weights is None else dict(modality_pair_weights)
@@ -115,7 +118,10 @@ class DirectedRelationObjective(ContextualLoss):
                 ):
                     raise ValueError("modalities must contain M nonempty strings")
                 modalities = tuple(modalities)
-            if self.modality_pair_weights is not None and modalities is None:
+            if (
+                self.modality_pair_weights is not None
+                or self.modality_pairs is not None
+            ) and modalities is None:
                 raise ValueError("Configured modality weights require modalities")
             if pair_weights is not None and (
                 pair_weights.shape != scores.shape
@@ -134,6 +140,7 @@ class DirectedRelationObjective(ContextualLoss):
                 self.modality_pair_weights,
                 self.default_pair_weight,
                 repr(self.loss),
+                self.modality_pairs,
             )
         except (ValueError, TypeError, AttributeError, IndexError) as exc:
             error = f"{type(exc).__name__}: {exc}"
@@ -150,6 +157,7 @@ class DirectedRelationObjective(ContextualLoss):
             key=key,
             scores=scores,
             modalities=modalities,
+            modality_pairs=self.modality_pairs,
         )
         modal = None
         if self.modality_pair_weights is not None or self.default_pair_weight != 1:

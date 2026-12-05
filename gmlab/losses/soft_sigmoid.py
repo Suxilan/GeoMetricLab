@@ -48,6 +48,22 @@ def validate_modality_weights(mapping, default):
             )
 
 
+class _PairCalibration(nn.Module):
+    """One ordered pair's scalar calibration; keys live in a deterministic pool."""
+
+    def __init__(self, scale, bias, learnable_scale, learnable_bias):
+        super().__init__()
+        for name, value, trainable in (
+            ("logit_scale", math.log(scale), learnable_scale),
+            ("logit_bias", bias, learnable_bias),
+        ):
+            tensor = torch.tensor(value, dtype=torch.float32)
+            if trainable:
+                self.register_parameter(name, nn.Parameter(tensor))
+            else:
+                self.register_buffer(name, tensor)
+
+
 class SoftSigmoidLoss(nn.Module):
     """Evaluate directed soft targets [A,R] for query [A,D] and key [R,D] streams.
 
@@ -74,6 +90,7 @@ class SoftSigmoidLoss(nn.Module):
         pos_threshold=0.0,
         modality_pair_weights=None,
         default_pair_weight=None,
+        pair_calibration=None,
     ):
         super().__init__()
         if reduction not in {
@@ -114,14 +131,56 @@ class SoftSigmoidLoss(nn.Module):
         validate_modality_weights(modality_pair_weights, self.default_pair_weight)
         scale = torch.tensor(math.log(init_logit_scale), dtype=torch.float32)
         bias = torch.tensor(init_logit_bias, dtype=torch.float32)
-        if learnable_scale:
+        if learnable_scale and pair_calibration is None:
             self.logit_scale = nn.Parameter(scale)
         else:
             self.register_buffer("logit_scale", scale)
-        if learnable_bias:
+        if learnable_bias and pair_calibration is None:
             self.logit_bias = nn.Parameter(bias)
         else:
             self.register_buffer("logit_bias", bias)
+
+        self.calibration_pairs = ()
+        self.calibrations = nn.ModuleList()
+        self.calibration_settings = []
+        if pair_calibration is not None:
+            if not isinstance(pair_calibration, Mapping) or not pair_calibration:
+                raise ValueError("pair_calibration must map ordered pairs to settings")
+            validate_modality_weights(dict.fromkeys(pair_calibration, 1.0), 0)
+            self.calibration_pairs = tuple(sorted(pair_calibration))
+            missing = {
+                pair
+                for pair, weight in (self.modality_pair_weights or {}).items()
+                if weight > 0 and pair not in pair_calibration
+            }
+            if missing:
+                raise ValueError(
+                    f"Active modality pairs lack pair_calibration: {sorted(missing)}"
+                )
+            allowed = {
+                "init_logit_scale",
+                "init_logit_bias",
+                "learnable_scale",
+                "learnable_bias",
+            }
+            for pair in self.calibration_pairs:
+                options = pair_calibration[pair]
+                if not isinstance(options, Mapping) or set(options) - allowed:
+                    raise ValueError("Invalid ordered-pair calibration settings")
+                scale = options.get("init_logit_scale", init_logit_scale)
+                bias = options.get("init_logit_bias", init_logit_bias)
+                ls = options.get("learnable_scale", learnable_scale)
+                lb = options.get("learnable_bias", learnable_bias)
+                if (
+                    not math.isfinite(scale)
+                    or scale <= 0
+                    or not math.isfinite(bias)
+                    or type(ls) is not bool
+                    or type(lb) is not bool
+                ):
+                    raise ValueError("Invalid ordered-pair scale, bias or learnability")
+                self.calibrations.append(_PairCalibration(scale, bias, ls, lb))
+                self.calibration_settings.append((pair, scale, bias, ls, lb))
 
     def extra_repr(self):
         return str(
@@ -132,6 +191,7 @@ class SoftSigmoidLoss(nn.Module):
                 self.pos_threshold,
                 self.modality_pair_weights,
                 self.default_pair_weight,
+                tuple(self.calibration_settings),
             )
         )
 
@@ -188,11 +248,49 @@ class SoftSigmoidLoss(nn.Module):
             if self.normalize:
                 q, k = F.normalize(q, dim=-1), F.normalize(k, dim=-1)
             similarities = q @ k.T
-            logits = (
+            scale = (
                 self.logit_scale.float().clamp(max=math.log(self.max_logit_scale)).exp()
-                * similarities
-                + self.logit_bias.float()
             )
+            bias = self.logit_bias.float()
+            calibration_mask = torch.ones(shape, device=query.device, dtype=torch.bool)
+            pair_reports = {}
+            parameter_zero = (scale + bias) * 0
+            if self.calibration_pairs:
+                if modalities is None or ref_modalities is None:
+                    raise ValueError("Ordered-pair calibration requires modalities")
+                calibration_mask = torch.zeros(
+                    shape, device=query.device, dtype=torch.bool
+                )
+                scale = scale.expand(shape)
+                bias = bias.expand(shape)
+                for pair, calibration in zip(self.calibration_pairs, self.calibrations):
+                    source, target = pair.split("->")
+                    rows = torch.tensor(
+                        [name == source for name in modalities],
+                        device=query.device,
+                        dtype=torch.bool,
+                    )
+                    cols = torch.tensor(
+                        [name == target for name in ref_modalities],
+                        device=query.device,
+                        dtype=torch.bool,
+                    )
+                    mask = rows[:, None] & cols[None, :]
+                    tau = (
+                        calibration.logit_scale.float()
+                        .clamp(max=math.log(self.max_logit_scale))
+                        .exp()
+                    )
+                    offset = calibration.logit_bias.float()
+                    scale, bias = (
+                        torch.where(mask, tau, scale),
+                        torch.where(mask, offset, bias),
+                    )
+                    calibration_mask |= mask
+                    parameter_zero = parameter_zero + (tau + offset) * 0
+                    pair_reports[f"logit_scale/{pair}"] = tau.detach()
+                    pair_reports[f"logit_bias/{pair}"] = offset.detach()
+            logits = scale * similarities + bias
             targets = targets.to(device=query.device, dtype=torch.float32)
             known = known.to(query.device)
             if (
@@ -226,13 +324,13 @@ class SoftSigmoidLoss(nn.Module):
                 ):
                     raise ValueError("Pair weights must be finite nonnegative [A,R]")
             active = known & (weights > 0) & (modal > 0)
+            if self.calibration_pairs and (active & ~calibration_mask).any():
+                raise ValueError("Active modality pairs lack pair_calibration")
             # Unknown NaN targets must not contaminate even a masked BCE path.
             losses = F.binary_cross_entropy_with_logits(
                 logits, targets.masked_fill(~active, 0), reduction="none"
             )
-            zero = (
-                q.sum() + k.sum() + self.logit_scale.float() + self.logit_bias.float()
-            ) * 0
+            zero = (q.sum() + k.sum()) * 0 + parameter_zero
             effective = (weights * modal).masked_fill(~active, 0)
 
             def mean(mask, weight=effective):
@@ -265,7 +363,9 @@ class SoftSigmoidLoss(nn.Module):
                 means, group_weights = [], []
                 for source in sorted(set(modalities)):
                     rows = torch.tensor(
-                        [name == source for name in modalities], device=query.device
+                        [name == source for name in modalities],
+                        device=query.device,
+                        dtype=torch.bool,
                     )
                     for target in sorted(set(ref_modalities)):
                         cols = torch.tensor(
@@ -279,11 +379,21 @@ class SoftSigmoidLoss(nn.Module):
                 group_weights = torch.stack(group_weights)
                 loss = (torch.stack(means) * group_weights).sum() / group_weights.sum()
             reports = {
-                "logit_scale": self.logit_scale.float()
-                .clamp(max=math.log(self.max_logit_scale))
-                .exp()
-                .detach(),
-                "logit_bias": self.logit_bias.float().detach(),
+                "logit_scale": (
+                    scale[active].mean()
+                    if self.calibration_pairs and active.any()
+                    else scale.mean()
+                    if scale.numel()
+                    else zero
+                ).detach(),
+                "logit_bias": (
+                    bias[active].mean()
+                    if self.calibration_pairs and active.any()
+                    else bias.mean()
+                    if bias.numel()
+                    else zero
+                ).detach(),
+                **pair_reports,
                 "active_pairs": active.sum().to(torch.float32).detach(),
             }
             for name, mask in (

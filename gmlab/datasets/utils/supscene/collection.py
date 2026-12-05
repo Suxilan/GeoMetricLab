@@ -50,11 +50,17 @@ class SubgraphDatasetCollection(ConcatDataset):
             raise ValueError("Collection sources must declare exclusive GeoIDs")
         return {**item, "gt_source": self.identity_namespace}
 
-    def relation_resolver(self, *, pos_th=0.3, neg_th=None):
+    def relation_resolver(self, *, pos_th=0.3, neg_th=None, score_view="directed"):
         """Merge static queries once, before workers and distributed execution."""
+        options = {"pos_th": pos_th, "neg_th": neg_th}
+        if score_view != "directed":
+            options["score_view"] = score_view
+        queries = [source.relation_resolver(**options) for source in self.datasets]
         graphs = {}
-        for source in self.datasets:
-            query = source.relation_resolver(pos_th=pos_th, neg_th=neg_th)
+        node_maps = (
+            {} if any(query.node_maps is not None for query in queries) else None
+        )
+        for query in queries:
             for identity, graph in query.graphs.items():
                 previous = graphs.get(identity)
                 if previous is not None and not _same_annotations(previous, graph):
@@ -63,6 +69,24 @@ class SubgraphDatasetCollection(ConcatDataset):
                         "use separate namespaces for unrelated sources"
                     )
                 graphs[identity] = graph
+            if node_maps is not None:
+                # An unmapped source uses physical IDs equal to graph node IDs.
+                # Preserve that contract when combining it with mapped sources.
+                mappings = query.node_maps
+                if mappings is None:
+                    mappings = {
+                        identity: dict(enumerate(range(graph.N)))
+                        for identity, graph in query.graphs.items()
+                    }
+                for identity, mapping in mappings.items():
+                    if identity in node_maps and node_maps[identity] != mapping:
+                        raise ValueError("Shared GeoID has conflicting node_maps")
+                    node_maps[identity] = mapping
         return SceneRelations(
-            graphs, pos_th=pos_th, neg_th=neg_th, source=self.identity_namespace
+            graphs,
+            pos_th=pos_th,
+            neg_th=neg_th,
+            source=self.identity_namespace,
+            node_maps=node_maps,
+            score_view=score_view,
         )

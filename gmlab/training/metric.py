@@ -23,6 +23,7 @@ from ..losses.registry import build_loss, build_pml_component
 from .collectives import CandidateCollectives
 from .candidates import (
     local_references,
+    validate_modality_pairs,
 )
 from .indices import pair_indices
 from .relations import (
@@ -89,6 +90,7 @@ class MetricObjective(ContextualLoss):
         custom_loss_module: str | None = None,
         custom_supports_relations: bool | None = None,
         distributed_backend: Literal["auto", "pml", "autograd"] = "auto",
+        modality_pairs=None,
     ) -> None:
         super().__init__()
         if labels_scope not in {"global", "rank"}:
@@ -102,6 +104,7 @@ class MetricObjective(ContextualLoss):
             custom_supports_relations,
         )
         self.relation_resolvers = {}
+        self.modality_pairs = validate_modality_pairs(modality_pairs)
         self.supports_relations = self.input_contract.supports_relations
         if (miner_name is None or miner_name == "no_miner") and miner_kwargs:
             raise ValueError("miner_kwargs requires an enabled miner")
@@ -248,7 +251,14 @@ class MetricObjective(ContextualLoss):
         bind_relation_resolver(self.relation_resolvers, resolver)
 
     def _prepare_relations(
-        self, values, relations, pair_weights, collectives, key=None
+        self,
+        values,
+        relations,
+        pair_weights,
+        collectives,
+        key=None,
+        labels=None,
+        modalities=None,
     ):
         """Bind static masks to local/global reference rows, then select candidates."""
         if not self.supports_relations:
@@ -260,6 +270,10 @@ class MetricObjective(ContextualLoss):
             collectives,
             self.relation_resolvers,
             key=key,
+            labels=labels,
+            labels_scope=self.labels_scope,
+            modalities=modalities,
+            modality_pairs=self.modality_pairs,
         )
         references = local_references(batch)
         positive, negative = batch.positive, batch.negative
@@ -284,6 +298,7 @@ class MetricObjective(ContextualLoss):
             weights[:, offset : offset + len(batch.embeddings)] = batch.pair_weights
         return PreparedMetric(
             batch.embeddings,
+            labels=batch.labels,
             indices=indices,
             references=references.embeddings,
             pair_weights=weights,
@@ -392,12 +407,17 @@ class MetricObjective(ContextualLoss):
         pair_weights: torch.Tensor | None = None,
         indices_tuple: IndicesTuple | None = None,
         gather_fn: GatherFunction | None = None,
+        scene_ids=None,
+        sample_ids=None,
+        modalities=None,
     ) -> dict[str, torch.Tensor]:
         """Return scalar loss/reports for descriptors [A,D] and prepared supervision.
 
         query/key (or embeddings/ref_emb) may instead bind two aligned [M,D]
-        streams with explicit relations. Labels/tuples retain the single-stream
-        path; class labels are never fabricated from directed annotations.
+        streams with explicit relations or real ID labels. Ordered modality_pairs
+        restrict candidates after identity exclusion. Physical duplicates require
+        scene_ids and sample_ids together. The native single-stream labels/tuples
+        path remains available; class labels never come from directed annotations.
         Explicit tuples may accompany labels. With distributed execution their
         rank-local indices are offset into the gathered row space; no unobserved
         cross-rank pairs are added. Static relation candidates retain identity
@@ -425,14 +445,60 @@ class MetricObjective(ContextualLoss):
             if key is not None:
                 selection_error = "ValueError: Supply key or ref_emb, not both"
             key = ref_emb
+        id_candidates = labels is not None and (
+            key is not None
+            or self.modality_pairs is not None
+            or scene_ids is not None
+            or sample_ids is not None
+        )
+        candidate_relations = relations
         error, signature = None, None
         try:
             if selection_error:
                 raise ValueError(selection_error)
-            if key is not None:
-                if relations is None:
+            if id_candidates:
+                if relations is not None or indices_tuple is not None:
                     raise ValueError(
-                        "Dual streams require explicit relation supervision"
+                        "ID candidate preparation cannot mix relations or explicit tuples"
+                    )
+                if not self.supports_relations:
+                    raise ValueError(
+                        "This PML objective does not support explicit ID pair candidates"
+                    )
+                if self.distributed_backend == "pml" and collectives.active:
+                    raise ValueError(
+                        "Identity-filtered candidates require auto or autograd backend"
+                    )
+                if (scene_ids is None) != (sample_ids is None):
+                    raise ValueError(
+                        "Supply both scene_ids and sample_ids for physical identity"
+                    )
+                from ..datasets.utils.relations import prepare_relations
+
+                candidate_relations = prepare_relations(
+                    embeddings.new_zeros((len(embeddings), len(embeddings))),
+                    pair_mask=torch.zeros(
+                        (len(embeddings), len(embeddings)),
+                        dtype=torch.bool,
+                        device=embeddings.device,
+                    ),
+                    scene_ids=scene_ids,
+                    sample_ids=sample_ids,
+                )
+            if modalities is not None:
+                if (
+                    isinstance(modalities, (str, bytes))
+                    or len(modalities) != len(embeddings)
+                    or any(not isinstance(name, str) or not name for name in modalities)
+                ):
+                    raise ValueError("modalities must contain one name per valid row")
+                modalities = tuple(modalities)
+            if self.modality_pairs is not None and modalities is None:
+                raise ValueError("modality_pairs requires modalities")
+            if key is not None:
+                if relations is None and not id_candidates:
+                    raise ValueError(
+                        "Dual streams require labels or relation supervision"
                     )
                 if (
                     not torch.is_tensor(key)
@@ -446,7 +512,16 @@ class MetricObjective(ContextualLoss):
                     )
             signature = self._input_signature(
                 embeddings, labels, relations, pair_weights, indices_tuple, collectives
-            ) + (key is not None,)
+            ) + (
+                key is not None,
+                id_candidates,
+                self.modality_pairs,
+                modalities is not None,
+                scene_ids is not None,
+                sample_ids is not None,
+                self.labels_scope,
+                str(torch.as_tensor(labels).dtype) if labels is not None else None,
+            )
         except (TypeError, ValueError, IndexError, AttributeError) as exc:
             error = f"{type(exc).__name__}: {exc}"
         check_rank_consistency(error, signature, enabled=self.distributed)
@@ -465,9 +540,15 @@ class MetricObjective(ContextualLoss):
                     references = references.float()
                 if self.normalize_embeddings:
                     references = F.normalize(references, dim=-1, eps=1e-6)
-            if relations is not None:
+            if candidate_relations is not None:
                 prepared = self._prepare_relations(
-                    values, relations, pair_weights, collectives, key=references
+                    values,
+                    candidate_relations,
+                    pair_weights,
+                    collectives,
+                    key=references,
+                    labels=labels if id_candidates else None,
+                    modalities=modalities,
                 )
             else:
                 prepared = self._prepare_native(

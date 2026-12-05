@@ -268,7 +268,7 @@ class SubgraphDataset(GeoDataset, ABC):
         """Decode a selected image; GeoDataset owns transform application."""
         return load_rgb_image(row)
 
-    def relation_resolver(self, *, pos_th=0.3, neg_th=None):
+    def relation_resolver(self, *, pos_th=0.3, neg_th=None, score_view="directed"):
         """Build a read-only GT query for selected local or gathered identities.
 
         The query owns references to static graphs, not Dataset workers or
@@ -283,7 +283,11 @@ class SubgraphDataset(GeoDataset, ABC):
         if len(graphs) != len(self.scenes):
             raise ValueError("Duplicate scene keys in one identity namespace")
         return SceneRelations(
-            graphs, pos_th=pos_th, neg_th=neg_th, source=self.identity_namespace
+            graphs,
+            pos_th=pos_th,
+            neg_th=neg_th,
+            source=self.identity_namespace,
+            score_view=score_view,
         )
 
     def node_modality(self, graph, node_index: int) -> str:

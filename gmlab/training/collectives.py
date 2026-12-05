@@ -10,7 +10,9 @@ from ..utils.distributed import gather_objects, broadcast_object
 class CandidateCollectives(MetricCollectives):
     """Gather aligned candidate tensors without interpreting raw annotations."""
 
-    def global_relations(self, batch: RelationBatch) -> RelationBatch:
+    def global_relations(
+        self, batch: RelationBatch, *, labels_scope="global"
+    ) -> RelationBatch:
         """Gather descriptors and preserve observed GT as diagonal rank blocks."""
         sizes = self.sizes(len(batch.embeddings), batch.embeddings.device)
         group_counts = self.sizes(batch.num_groups, batch.embeddings.device)
@@ -55,6 +57,10 @@ class CandidateCollectives(MetricCollectives):
                 if self.rank == 0
                 else None
             )
+        labels = None
+        if batch.labels is not None:
+            parts = self.gather_variable(batch.labels, sizes)
+            labels = _combine_labels(parts, labels_scope, negative_unknown=True)
         return RelationBatch(
             embeddings,
             *matrices,
@@ -65,6 +71,7 @@ class CandidateCollectives(MetricCollectives):
             references,
             scores,
             modalities,
+            labels,
         )
 
     def ids(
@@ -76,11 +83,18 @@ class CandidateCollectives(MetricCollectives):
         sizes = self.sizes(len(embeddings), embeddings.device)
         embeddings = torch.cat(self.gather_variable(embeddings, sizes, sync_grads=True))
         parts = self.gather_variable(labels, sizes)
-        if labels_scope == "global":
-            return embeddings, torch.cat(parts)
-        keys = [
-            torch.stack((torch.full_like(part, rank), part), dim=1)
-            for rank, part in enumerate(parts)
-        ]
-        labels = torch.unique(torch.cat(keys), dim=0, return_inverse=True)[1]
-        return embeddings, labels
+        return embeddings, _combine_labels(parts, labels_scope)
+
+
+def _combine_labels(parts, scope, *, negative_unknown=False):
+    if scope == "global":
+        return torch.cat(parts)
+    if scope != "rank":
+        raise ValueError("labels_scope must be global or rank")
+    keys = [
+        torch.stack((torch.full_like(part, rank), part), dim=1)
+        for rank, part in enumerate(parts)
+    ]
+    labels = torch.unique(torch.cat(keys), dim=0, return_inverse=True)[1]
+    # Negative ID annotations remain invalid rather than becoming new classes.
+    return labels.masked_fill(torch.cat(parts) < 0, -1) if negative_unknown else labels

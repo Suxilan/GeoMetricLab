@@ -29,7 +29,7 @@ class RelationSupervision(NamedTuple):
     row_indices: torch.Tensor
     padded_shape: tuple[int, int]
     exclusive_scenes: bool = False
-    source: tuple[str, float, float | None] | None = None
+    source: tuple | None = None
 
 
 def stable_id(value: str) -> int:
@@ -261,6 +261,8 @@ def prepare_relation_supervision(
     scene_ids=None,
     sample_ids=None,
     modalities=None,
+    labels=None,
+    score_view: str = "directed",
     pos_th: float = 0.3,
     neg_th: float | None = None,
     exclusive_scenes: bool = False,
@@ -278,6 +280,8 @@ def prepare_relation_supervision(
     Continuous scores and modalities stay separate from binary relations.
     Optional pair_weights apply the explicit data-side positive-score policy.
     """
+    original_scores = overlap
+    overlap = relation_score_view(overlap, pair_mask, mode=score_view)
     relations = prepare_relations(
         overlap,
         node_mask=node_mask,
@@ -296,6 +300,22 @@ def prepare_relation_supervision(
         "groups": relations.groups,
         "num_groups": relations.num_groups,
     }
+    if labels is not None:
+        batch_size, nodes_per_group = relations.padded_shape
+        values = integer_tensor(labels, device=overlap.device, name="labels").reshape(
+            -1
+        )
+        if len(values) == batch_size:
+            values = values.repeat_interleave(nodes_per_group)
+        if len(values) != batch_size * nodes_per_group:
+            raise ValueError("labels must align with B or B*N source rows")
+        supervision["labels"] = values[relations.row_indices]
+        supervision["scene_ids"] = relations.scene_ids
+        supervision["sample_ids"] = relations.sample_ids
+    if score_view != "directed":
+        supervision["raw_scores"] = continuous_relation_scores(
+            original_scores, relations
+        ).float()
     if modalities is not None:
         batch_size, nodes_per_group = relations.padded_shape
         groups = [modalities] if overlap.ndim == 2 else modalities
@@ -344,3 +364,27 @@ def positive_pair_weights(scores: torch.Tensor, gamma: float = 2.0) -> torch.Ten
     if not 0 < float(gamma) < float("inf"):
         raise ValueError("positive_gamma must be finite and positive")
     return scores.clamp_min(0).pow(float(gamma))
+
+
+def relation_score_view(scores, known=None, *, mode="directed"):
+    """Return a score view without adding known pairs or mutating raw GT.
+
+    symmetric_max takes max of observed forward/reverse values only at the
+    original known positions. An absent reverse edge is never filled with zero
+    or promoted to known. Supports square [...,N,N] arrays of tensor scores.
+    """
+    if mode not in {"directed", "symmetric_max"}:
+        raise ValueError("score_view must be directed or symmetric_max")
+    if mode == "directed":
+        return scores
+    if scores.ndim not in (2, 3) or scores.shape[-1] != scores.shape[-2]:
+        raise ValueError("Score views require [N,N] or [B,N,N]")
+    mask = (
+        torch.ones_like(scores, dtype=torch.bool)
+        if known is None
+        else torch.as_tensor(known, device=scores.device)
+    )
+    if mask.shape != scores.shape or mask.dtype != torch.bool:
+        raise ValueError("known must be boolean and align with scores")
+    observed = scores.masked_fill(~mask, -torch.inf)
+    return torch.maximum(observed, observed.transpose(-1, -2)).masked_fill(~mask, 0)

@@ -3,7 +3,8 @@
 import torch
 
 from ..utils.distributed import check_rank_consistency
-from .candidates import bind_relations, apply_candidate_policy
+from .candidates import bind_relations, apply_candidate_policy, filter_modality_pairs
+from pytorch_metric_learning.utils import loss_and_miner_utils as lmu
 
 
 def bind_relation_resolver(resolvers, resolver):
@@ -57,6 +58,9 @@ def prepare_relation_candidates(
     key=None,
     scores=None,
     modalities=None,
+    labels=None,
+    labels_scope="global",
+    modality_pairs=None,
 ):
     """Bind aligned [M,D] streams, gather ranks, resolve GT and apply identity policy.
 
@@ -69,8 +73,26 @@ def prepare_relation_candidates(
         references=key,
         scores=scores,
         modalities=modalities,
+        labels=None if labels is None else torch.as_tensor(labels, device=query.device),
     )
     if collectives.active:
-        batch = collectives.global_relations(batch)
-    batch = resolve_relation_gt(batch, relations.source, resolvers, collectives)
-    return apply_candidate_policy(batch, relations.exclusive_scenes)
+        batch = collectives.global_relations(batch, labels_scope=labels_scope)
+    if labels is None:
+        batch = resolve_relation_gt(batch, relations.source, resolvers, collectives)
+        batch = apply_candidate_policy(batch, relations.exclusive_scenes)
+    else:
+        positive, negative = (
+            torch.zeros_like(batch.known),
+            torch.zeros_like(batch.known),
+        )
+        ap, pp, an, nn = lmu.get_all_pairs_indices(batch.labels, batch.labels)
+        positive[ap, pp], negative[an, nn] = True, True
+        valid = batch.labels >= 0
+        positive &= valid[:, None] & valid[None, :]
+        negative &= valid[:, None] & valid[None, :]
+        positive.fill_diagonal_(False)
+        batch = batch._replace(
+            positive=positive, negative=negative, known=positive | negative
+        )
+        batch = apply_candidate_policy(batch, False)
+    return filter_modality_pairs(batch, modality_pairs)

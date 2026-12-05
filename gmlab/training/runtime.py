@@ -370,7 +370,7 @@ def fit(
 ) -> pl.Trainer:
     """Train/validate with a native Trainer, returning it for test/predict use.
 
-    ``logger=None`` creates an owned official SwanLabLogger (online unless
+    ``logger=None`` creates an owned SwanLab logger (online unless
     tracking.mode is explicitly supplied). ``False`` disables recording;
     a component mapping creates an owned Lightning logger, finalized once at
     the end of this run. An injected logger instance is borrowed and never

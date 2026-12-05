@@ -11,6 +11,8 @@ from pytorch_lightning.utilities.rank_zero import rank_zero_only
 from pytorch_lightning.utilities.seed import isolate_rng
 
 from ..components import build_component
+from .swanlab_logger import SwanLabSDKLogger
+import logging
 
 
 def _current_swanlab_run(swanlab):
@@ -110,7 +112,9 @@ def is_swanlab_logger(logger: Logger) -> bool:
     """
     integration = sys.modules.get("swanlab.integration.pytorch_lightning")
     logger_type = getattr(integration, "SwanLabLogger", None)
-    return logger_type is not None and isinstance(logger, logger_type)
+    return isinstance(logger, SwanLabSDKLogger) or (
+        logger_type is not None and isinstance(logger, logger_type)
+    )
 
 
 def create_configured_logger(specification: Mapping[str, Any]) -> Logger:
@@ -140,7 +144,17 @@ def create_swanlab_logger(options: Mapping[str, Any]) -> Logger:
     # SDK imports can consume Python/NumPy RNG before experiment initialization.
     with _isolate_logger_rng():
         import swanlab
-        from swanlab.integration.pytorch_lightning import SwanLabLogger
+
+        try:
+            from swanlab.integration.pytorch_lightning import SwanLabLogger
+        except ImportError:
+            SwanLabLogger = SwanLabSDKLogger
+        if isinstance(SwanLabLogger, type) and not issubclass(SwanLabLogger, Logger):
+            SwanLabLogger = SwanLabSDKLogger
+        if SwanLabLogger is SwanLabSDKLogger:
+            logging.getLogger(__name__).info(
+                "Using SwanLab SDK adapter for the active pytorch_lightning Logger namespace"
+            )
 
         if rank_zero_only.rank == 0 and _current_swanlab_run(swanlab) is not None:
             raise RuntimeError(

@@ -16,12 +16,26 @@ from ..components import component_definition
 
 
 def build_affine(
-    in_features: int, out_features: int, *, trainable: bool, bias: bool = True
+    in_features: int,
+    out_features: int,
+    *,
+    trainable: bool,
+    bias: bool = True,
+    initialization: str = "default",
 ) -> nn.Linear:
     """Construct a native Linear with explicit parameter trainability."""
     if type(trainable) is not bool:
         raise ValueError("Affine trainable must be boolean")
-    return nn.Linear(in_features, out_features, bias=bias).requires_grad_(trainable)
+    if initialization not in {"default", "identity"}:
+        raise ValueError("Affine initialization must be default or identity")
+    layer = nn.Linear(in_features, out_features, bias=bias)
+    if initialization == "identity":
+        if in_features != out_features:
+            raise ValueError("Identity initialization requires equal dimensions")
+        nn.init.eye_(layer.weight)
+        if layer.bias is not None:
+            nn.init.zeros_(layer.bias)
+    return layer.requires_grad_(trainable)
 
 
 def _mounting_layout(model: nn.Module, outputs) -> tuple[str, dict[str, int], object]:

@@ -318,16 +318,9 @@ class PrioritySubgraphSampler:
                 or modalities[node] in self.anchor_modalities
             ]
             if anchors:
-                indices = np.array(anchors + candidates, dtype=np.int64)
-                scores, known = graph.dense_relations(indices)
-                scores = scores[: len(anchors), len(anchors) :]
-                known = known[: len(anchors), len(anchors) :]
-                positive = (known & (scores >= self.pos_th)).any(axis=0)
-                negative = np.zeros(len(candidates), dtype=bool)
-                if self.hard_neg_th is not None:
-                    negative = (known & (scores <= self.hard_neg_th)).any(
-                        axis=0
-                    ) & ~positive
+                positive, negative = _priority_relation_masks(
+                    graph, anchors, candidates, self.pos_th, self.hard_neg_th
+                )
                 positives = [node for node, keep in zip(candidates, positive) if keep]
                 negatives = [node for node, keep in zip(candidates, negative) if keep]
             reserve = min(len(negatives), int(count * self.hard_neg_ratio))
@@ -341,3 +334,36 @@ class PrioritySubgraphSampler:
                     chosen_set.add(node)
             selected.extend(chosen)
         return np.asarray(selected, dtype=np.int64)
+
+
+def _priority_relation_masks(graph, anchors, candidates, pos_th, hard_neg_th):
+    """Classify outgoing anchor/candidate relations from canonical sparse COO.
+
+    SceneGraph has at most one record per directed pair. Count exceptions when
+    missing known-zero edges meet a threshold; otherwise select matching stored
+    edges directly. Memory is O(E + N + C), never O(C*C) or O(A*C).
+    """
+    count = len(candidates)
+    positions = np.full(graph.N, -1, dtype=np.int64)
+    positions[candidates] = np.arange(count)
+    outgoing = np.isin(graph.row, anchors)
+    targets = positions[graph.col[outgoing]]
+    values = graph.val[outgoing]
+    keep = targets >= 0
+    targets, values = targets[keep], values[keep]
+    missing_known = not getattr(graph, "missing_as_unknown", False)
+
+    def matches(selected, missing_matches):
+        if missing_known and missing_matches:
+            # A candidate fails only if every anchor has a stored exception.
+            exceptions = np.bincount(targets[~selected], minlength=count)
+            return exceptions < len(anchors)
+        result = np.zeros(count, dtype=bool)
+        result[targets[selected]] = True
+        return result
+
+    positive = matches(values >= pos_th, 0 >= pos_th)
+    negative = np.zeros(count, dtype=bool)
+    if hard_neg_th is not None:
+        negative = matches(values <= hard_neg_th, 0 <= hard_neg_th) & ~positive
+    return positive, negative

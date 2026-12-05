@@ -766,3 +766,11 @@ NPZ query/gallery indices address their respective input record row spaces;
 Image names remain in JSONL. Pools are explicit: no GT or self-exclusion policy is
 inferred from names. Export retains O(Q*K) results; the bridge remains a dense
 reference implementation. The default two-record JSONL retrieval path is unchanged.
+
+
+Priority sampler relation guidance reads the canonical sparse COO graph directly;
+no anchor/candidate or whole-scene square matrix is built during selection.
+Temporary guidance memory is O(E + N + C), for graph edges E, nodes N and current
+modality candidates C. The dataset materializes dense GT only after selecting the
+subgraph. Known-zero missing edges under the legacy policy and unknown missing
+edges under the directed policy retain their distinct threshold semantics.

@@ -7,6 +7,8 @@ from collections.abc import Sequence
 import torch
 from .local import load_dinov3
 from torch import nn
+from torch.utils.checkpoint import checkpoint
+from .peft_adapters import adapter_names, inject_adapters, select_adapter
 from torchvision.transforms import CenterCrop
 
 
@@ -102,8 +104,21 @@ class PEFTDinoV3(nn.Module):
         pretrained=True,
         dino=None,
         capture_attention=False,
+        gradient_checkpointing=False,
+        adapters: Sequence[str] | None = None,
+        train_norm: bool = True,
     ):
         super().__init__()
+        self.adapters = adapter_names(adapters)
+        if type(train_norm) is not bool:
+            raise TypeError("train_norm must be bool")
+        if capture_attention and gradient_checkpointing:
+            raise ValueError("Choose attention capture or gradient checkpointing")
+        self.gradient_checkpointing = gradient_checkpointing
+        if self.adapters is not None and lora_bias != "none":
+            raise ValueError(
+                "Multi-adapter frozen-base adaptation requires lora_bias=none"
+            )
 
         if backbone_name not in self.AVAILABLE_MODELS:
             raise ValueError(
@@ -173,12 +188,12 @@ class PEFTDinoV3(nn.Module):
         if self.num_layers == self.total_layers:
             if hasattr(self.dino, "norm") and hasattr(self.dino.norm, "parameters"):
                 for p in self.dino.norm.parameters():
-                    p.requires_grad = True
+                    p.requires_grad = train_norm
             if hasattr(self.dino, "cls_norm") and hasattr(
                 self.dino.cls_norm, "parameters"
             ):
                 for p in self.dino.cls_norm.parameters():
-                    p.requires_grad = True
+                    p.requires_grad = train_norm
 
         self.out_channels = self.dino.embed_dim
         self.n_storage_tokens = getattr(self.dino, "n_storage_tokens", 0)
@@ -214,7 +229,7 @@ class PEFTDinoV3(nn.Module):
         lora_targets: list[str],
     ) -> None:
         try:
-            from peft import LoraConfig, get_peft_model
+            from peft import LoraConfig
         except ImportError as exc:
             raise ImportError(
                 "PEFT is required for PEFTDinoV3. Please install: `pip install peft`"
@@ -241,7 +256,8 @@ class PEFTDinoV3(nn.Module):
             target_modules=target_modules,
         )
 
-        _ = get_peft_model(self.dino, peft_cfg)
+        control = inject_adapters(self.dino, peft_cfg, self.adapters)
+        object.__setattr__(self, "_peft_control", control)
 
         for name, p in self.dino.named_parameters():
             p.requires_grad = "lora_" in name
@@ -255,7 +271,8 @@ class PEFTDinoV3(nn.Module):
     def _hook_qkv(self, module, input, output) -> None:
         self._qkv_out = output
 
-    def forward(self, x: torch.Tensor):
+    def forward(self, x: torch.Tensor, *, adapter: str | None = None):
+        select_adapter(self, adapter)
         b, _, h, w = x.shape
 
         h_new = (h // self.patch_size) * self.patch_size
@@ -275,7 +292,19 @@ class PEFTDinoV3(nn.Module):
         x = x.detach()
 
         for blk in self.dino.blocks[self.split : self.num_layers]:
-            x = blk(x, rope_sincos)
+            if (
+                self.gradient_checkpointing
+                and self.training
+                and torch.is_grad_enabled()
+            ):
+
+                def run(value, current=blk, selected=adapter):
+                    select_adapter(self, selected)
+                    return current(value, rope_sincos)
+
+                x = checkpoint(run, x, use_reentrant=False)
+            else:
+                x = blk(x, rope_sincos)
 
         if self.num_layers == self.total_layers:
             if getattr(self.dino, "untie_cls_and_patch_norms", False):

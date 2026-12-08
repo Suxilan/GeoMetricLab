@@ -8,6 +8,7 @@ import torch
 from torch import nn
 from torch.utils.checkpoint import checkpoint
 from torchvision.transforms import functional as TF
+from .peft_adapters import adapter_names, inject_adapters, select_adapter
 
 
 class PEFTDinoV2(nn.Module):
@@ -40,8 +41,13 @@ class PEFTDinoV2(nn.Module):
         capture_attention: bool = False,
         gradient_checkpointing: bool = False,
         dino: nn.Module | None = None,
+        adapters: Sequence[str] | None = None,
+        train_norm: bool = True,
     ) -> None:
         super().__init__()
+        self.adapters = adapter_names(adapters)
+        if type(train_norm) is not bool:
+            raise TypeError("train_norm must be bool")
         if capture_attention and gradient_checkpointing:
             raise ValueError(
                 "Attention capture retains activations; choose it or gradient checkpointing"
@@ -84,7 +90,7 @@ class PEFTDinoV2(nn.Module):
             parameter.requires_grad_(False)
         self._inject_lora(lora_r, lora_alpha, lora_dropout, lora_bias, lora_targets)
         for parameter in self.dino.norm.parameters():
-            parameter.requires_grad_(True)
+            parameter.requires_grad_(train_norm)
         if capture_attention:
             self.dino.blocks[self.num_layers - 1].attn.qkv.register_forward_hook(
                 self._capture_qkv
@@ -100,7 +106,7 @@ class PEFTDinoV2(nn.Module):
     def _inject_lora(
         self, rank: int, alpha: int, dropout: float, bias: str, targets: Sequence[str]
     ) -> None:
-        from peft import LoraConfig, get_peft_model
+        from peft import LoraConfig
 
         prefixes = tuple(
             f"blocks.{index}." for index in range(self.split, self.num_layers)
@@ -116,7 +122,7 @@ class PEFTDinoV2(nn.Module):
             raise ValueError(f"No LoRA Linear modules match targets {tuple(targets)}")
         # PEFT injects into the base model in place. Keep its native token/block
         # interface and state names rather than registering a second wrapper.
-        get_peft_model(
+        control = inject_adapters(
             self.dino,
             LoraConfig(
                 r=rank,
@@ -125,7 +131,9 @@ class PEFTDinoV2(nn.Module):
                 bias=bias,
                 target_modules=selected,
             ),
+            self.adapters,
         )
+        object.__setattr__(self, "_peft_control", control)
         for name, parameter in self.dino.named_parameters():
             parameter.requires_grad_("lora_" in name)
 
@@ -149,8 +157,9 @@ class PEFTDinoV2(nn.Module):
         return (scores * head_dim**-0.5).softmax(dim=-1)
 
     def forward(
-        self, images: torch.Tensor
+        self, images: torch.Tensor, *, adapter: str | None = None
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        select_adapter(self, adapter)
         batch_size, _, height, width = images.shape
         crop_height = height // self.patch_size * self.patch_size
         crop_width = width // self.patch_size * self.patch_size
@@ -169,7 +178,12 @@ class PEFTDinoV2(nn.Module):
                 and self.training
                 and torch.is_grad_enabled()
             ):
-                tokens = checkpoint(block, tokens, use_reentrant=False)
+
+                def run(value, current=block, selected=adapter):
+                    select_adapter(self, selected)
+                    return current(value)
+
+                tokens = checkpoint(run, tokens, use_reentrant=False)
             else:
                 tokens = block(tokens)
         tokens = self.dino.norm(tokens)

@@ -1006,3 +1006,53 @@ migration; no alias loader or silent model conversion is supplied. New recipes
 reconstruct ordinary NamedBranches pool paths. Existing whitening assembly still
 supports GeoEncoder and unrouted NamedBranches only; routed stream provenance
 remains outside that stable mounting contract.
+
+
+### Shared PEFT backbones and named adapter views
+
+PEFTDinoV2 and PEFTDinoV3 accept adapters=None (native default adapter, unchanged
+state keys) or a nonempty sequence of unique named LoRA adapters. A single frozen
+base owns all adapters; adapters are not copies of the base. train_norm=True
+retains the existing final-norm training policy (DINOv3 applies final norms only
+at full depth); false freezes those norms. Multi-adapter mode requires
+lora_bias=none for the frozen base contract; single-default settings retain their
+existing validation. Both backbones support nonreentrant gradient_checkpointing with
+RNG preservation; attention capture and checkpointing are mutually exclusive.
+
+forward(images, adapter=...) requires an explicit declared name in multi-adapter
+mode. Single-default mode accepts None or default. Every checkpointed tail block
+binds its adapter inside the recomputed callable, preventing a later view from
+changing the adapter used during backward. Adapter selection uses native PEFT
+set_adapter and restores caller requires_grad flags, preserving earlier forwards'
+gradient paths and explicit freezing. Shared views execute serially; concurrent
+adapter switching on the same backbone is not a supported execution contract.
+
+NamedBranches assembly accepts shared_encoders, instantiated once as local
+construction dependencies. A PEFTAdapterView encoder selects its backbone with
+{ref: name}; the actual base is owned through ordinary child-module references:
+
+```yaml
+type: NamedBranches
+shared_encoders:
+  base:
+    type: PEFTDinoV2
+    adapters: [view_a, view_b]
+    train_norm: true
+    gradient_checkpointing: true
+encoders:
+  first: {type: PEFTAdapterView, backbone: {ref: base}, adapter: view_a}
+  second: {type: PEFTAdapterView, backbone: {ref: base}, adapter: view_b}
+# Supply head pools, encoder adapters, branches and modality routes as usual.
+```
+
+The reference is local to encoder backbone arguments, not a global registry or
+arbitrary dependency graph. Different views are different encoder keys and
+cannot be put into one merged encoder execution group. Shared weights are deduped
+by named_parameters/optimizer iteration; state_dict retains ordinary alias paths.
+Rebuild the same sharing before loading a full checkpoint. Parameter prefixes use
+the first registered ownership path, e.g.
+encoders.first.backbone.dino.blocks.0.attn.qkv.lora_A.view_a. Inspect
+named_parameters for exact model-specific paths. freeze_parameters and optimizer
+group prefixes keep their existing behavior; switching adapters never unfreezes a
+user-frozen parameter. Merely grouping by a view prefix does not isolate that
+adapter, because each view references the entire shared backbone.

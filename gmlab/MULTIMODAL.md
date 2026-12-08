@@ -488,3 +488,20 @@ Trainer, GeoMetricLoss or retrieval-metric branch should be added for its name.
 The grouped-input contracts above allow unequal modality counts and shapes,
 alternate modality names, reverse retrieval and GT-free prediction. Keep row
 identity alignment explicit when implementing another source or model.
+
+
+## Frozen base with multiple LoRA adapters
+
+Use NamedBranches.shared_encoders to construct one PEFTDinoV2 or PEFTDinoV3,
+then declare PEFTAdapterView entries in encoders with backbone: {ref: base} and
+an explicit adapter name. The views share the frozen parameter tensors and norm;
+each selected adapter owns independent LoRA parameters. Sharing an entire view
+shares its adapter; independent backbone entries still build independent bases.
+All three choices use the same branch and modality-route contracts.
+
+Checkpointed blocks bind the requested adapter during recomputation. Adapter
+switching preserves parameter freeze flags, so all configured trainable adapters
+can participate in one backward. DDP with an adapter absent on a rank needs an
+explicit unused-parameter policy. Native optimizer iteration deduplicates shared
+parameters; use exact named_parameters paths for adapter-specific freezing/LRs,
+not a view prefix that also owns other adapters. See the API adapter example.

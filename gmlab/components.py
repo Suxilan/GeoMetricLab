@@ -56,6 +56,7 @@ _COMPONENTS = {
     "group_samples": "gmlab.datasets.utils.samples.group_samples",
     "modality_collate": "gmlab.datasets.utils.multimodal.modality_collate",
     "AnyLoc": "gmlab.models.anyloc.build_anyloc",
+    "PEFTAdapterView": "gmlab.models.backbone.peft_adapters.PEFTAdapterView",
     "NamedBranches": "gmlab.models.branches.build_named_branches",
     "Affine": "gmlab.models.assembly.build_affine",
     "pooled_descriptor": "gmlab.models.branches.pooled_descriptor",

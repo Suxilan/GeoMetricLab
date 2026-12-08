@@ -485,10 +485,23 @@ def build_named_branches(
     feature_outputs: Mapping[str, str] | None = None,
     modality_routes: Mapping[str, str | Mapping[str, str]] | None = None,
     execution_groups: Mapping[str, Sequence[Sequence[str]]] | None = None,
+    shared_encoders: Mapping | None = None,
 ) -> NamedBranches:
     """Build each local module pool once; branch references express YAML sharing."""
+    shared = _build_pool(shared_encoders)
+    encoder_pool = {}
+    for name, specification in encoders.items():
+        if isinstance(specification, Mapping) and "backbone" in specification:
+            arguments = dict(specification)
+            reference = arguments["backbone"]
+            if isinstance(reference, Mapping) and set(reference) == {"ref"}:
+                if reference["ref"] not in shared:
+                    raise ValueError("Unknown shared encoder reference")
+                arguments["backbone"] = shared[reference["ref"]]
+            specification = arguments
+        encoder_pool[name] = build_component(specification)
     return NamedBranches(
-        encoders=_build_pool(encoders),
+        encoders=encoder_pool,
         heads=_build_pool(heads),
         branches=branches,
         normalizations=_build_pool(normalizations),

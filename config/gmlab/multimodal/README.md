@@ -48,9 +48,13 @@ manifests and set their `split` field for independent model selection.
 | Sampling quotas | Dataset `sampler` |
 | Batch grouping | Source `loader.collate_fn` |
 
-`ModalityEncoder` supports a shared encoder or separate encoders with modality
-heads. `NamedBranches` lets branches reference encoder, head, normalization and
-postprocessing pools. Reusing a pool entry shares that module and its state.
+`NamedBranches` references encoder, head, normalization and postprocessing pools.
+Reusing a pool entry shares parameters and state. `modality_routes` maps each
+modality to a branch or a named slot-to-branch mapping. Identical upstream work
+is reused within each modality; execution_groups explicitly merges modalities at
+selected stages. For example, `execution_groups: {normalizations: [[m1, m2]]}`
+uses one mixed BN call when both routes reference the same normalization entry.
+Omit this setting to keep separate calls through the shared BN.
 
 Grouped inputs have `inputs: {modality: Tensor[Nm,...]}` and
 `positions: {modality: int64[Nm]}`. Positions restore the original sample order.

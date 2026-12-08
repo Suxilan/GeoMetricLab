@@ -63,9 +63,9 @@ The cache identity records the pipeline class and inference settings.
 | Requirement | Model configuration | Data configuration |
 | --- | --- | --- |
 | One descriptor model | `GeoEncoder`: backbone, aggregator, BN, optional projection | `data.train.dataset` and `loader` |
-| Shared encoder, different modality heads | `ModalityEncoder`: one `encoder`, named `heads` | Grouped modality collate |
+| Shared encoder, different modality heads | `NamedBranches`: one encoder pool entry, named heads | Grouped modality collate |
 | Shared/independent backbone, agg, BN, postprocessor | `NamedBranches` component pools plus `modality_routes` | Grouped modality collate |
-| Different networks/input shapes, e.g. images and points | Per-modality `encoders` in `ModalityEncoder` or routed `NamedBranches` | Downstream Dataset/collate supplies each modality Tensor |
+| Different networks/input shapes, e.g. images and points | Per-modality encoder references in `NamedBranches` | Downstream Dataset/collate supplies each modality Tensor |
 | Joint training on independent datasets | Compose the task route under `MultiDatasetPipeline.task`; keep the shared model | `data.train.sources`, each with Dataset, loader, loss and optional pipeline overrides |
 
 Start with these complete recipes:
@@ -145,65 +145,45 @@ from a field they never stored. Model-only initialization remains separate.
 
 ## Modality branches and multiple heads
 
-A modality selects one network branch. Branches may use CNNs, ViTs, point
-encoders or other injected `nn.Module` implementations. Multiple heads belong
-inside a branch; they do not route one modality through other network branches.
+`NamedBranches` is the composable container for both named outputs and modality
+routing. Its four pools are encoders, heads, normalizations and postprocessors.
+Each branch references those pools and may apply final L2 normalization.
 
-`ModalityEncoder` accepts `inputs: {modality: Tensor[Nm,...]}` and
-`positions: {modality: int64[Nm]}`. The existing `images` key remains supported.
-Positions partition `[0,N)` exactly. Each modality head returns one `[Nm,D]`
-Tensor or named `[Nm,Dk]` Tensors. Present modalities must expose the same output
-names and width per output. Different outputs may have different widths.
-Results retain original row order; absent modalities execute no network or head.
-
-```python
-from torch import nn
-import timm
-from gmlab.models.multimodal import ModalityEncoder
-
-
-class PointEncoder(nn.Module):
-    """Example downstream encoder: [N,P,3] points -> [N,128]."""
-
-    def __init__(self):
-        super().__init__()
-        self.features = nn.Sequential(nn.Linear(3, 128), nn.ReLU())
-
-    def forward(self, points):
-        return self.features(points).mean(dim=1)
-
-
-class DescriptorHeads(nn.Module):
-    def __init__(self):
-        super().__init__()
-        self.retrieval = nn.Sequential(nn.Linear(128, 64), nn.BatchNorm1d(64))
-        self.detail = nn.Sequential(nn.Linear(128, 32), nn.BatchNorm1d(32))
-
-    def forward(self, features):
-        return {"retrieval": self.retrieval(features), "detail": self.detail(features)}
-
-
-# Random initialization for a self-contained composition example.
-cnn_encoder = timm.create_model("resnet18", pretrained=False, num_classes=128)
-vit_encoder = timm.create_model(
-    "vit_tiny_patch16_224", pretrained=False, num_classes=128
-)
-# These names are application configuration, not library roles.
-shared_heads = DescriptorHeads()
-model = ModalityEncoder(
-    encoders={"rgb": cnn_encoder, "thermal": vit_encoder, "lidar": PointEncoder()},
-    heads={"rgb": shared_heads, "thermal": shared_heads, "lidar": DescriptorHeads()},
-    normalize=True,
-)
+```yaml
+type: NamedBranches
+encoders:
+  shared: {type: torch.nn.Identity}
+heads:
+  aggregate: {type: torch.nn.Linear, in_features: 8, out_features: 4}
+postprocessors:
+  q: {type: torch.nn.Linear, in_features: 4, out_features: 2}
+  k: {type: torch.nn.Linear, in_features: 4, out_features: 3}
+branches:
+  query: {encoder: shared, head: aggregate, postprocess: q}
+  key: {encoder: shared, head: aggregate, postprocess: k}
+modality_routes:
+  m1: {q: query, k: key}
+  m2: {q: query, k: key}
 ```
 
-RGB and thermal share heads and BN state; LiDAR has independent heads and BN.
-Shared modules execute separately per present group, so BN updates follow group
-order. To share selected layers only, reference those modules inside downstream
-heads. YAML supports the same sharing through local `modules` and `{ref: name}`.
-For a single output per modality, `NamedBranches` with `modality_routes` exposes
-encoder/head/BN/postprocessor pools directly. Its unrouted mode can also compose
-several heads **inside** one modality branch; it does not infer modality routing.
+One aggregator call per modality feeds both slots. Maps must expose identical
+slots for every declared modality. A simple route `m1: query` returns one Tensor;
+slot maps return named Tensors. Do not mix these two route forms. Grouped inputs
+provide inputs and positions; positions partition the original row space exactly.
+Missing modalities run nothing. Different slots may have different widths.
+
+Parameter sharing does not merge modalities. Explicit execution_groups selects
+merged execution at any of the four stages. Groups are disjoint sequences of at
+least two declared modalities with identical module references per output slot.
+Inputs must have matching trailing shape, dtype and device. Tensor trees are
+supported when their structure and all Tensor leaves align. No automatic resizing
+or casting occurs. Only present members participate in a configured group.
+
+`execution_groups: {normalizations: [[m1, m2]]}` provides mixed BN when both routes
+reference the same normalization. Omitting it uses separate calls with a shared
+running-state buffer; it does not create independent per-modality running stats.
+Independent BN requires separate normalization pool entries. SyncBN and absent
+branches still require an explicit distributed execution policy.
 
 ## Compose with multiple training datasets
 
@@ -472,39 +452,11 @@ per-image cache reuse for a new stateful model is established here.
 
 ## Model composition and objectives
 
-`from gmlab.models import ModalityEncoder` accepts constructed modules:
-
-```python
-model = ModalityEncoder(
-    encoder=shared_encoder,
-    heads={"satellite": satellite_head, "drone": drone_head},
-    feature_adapter=select_encoder_features,
-)
-```
-
-Alternatively supply `encoders={...}` instead of `encoder`. The YAML factory
-constructs these modules from component specifications. With GeoEncoder,
-`feature_adapter: descriptor_features` selects its descriptor tuple element.
-All heads return [Nm,D] with the same D. The model restores original row order
-and optionally L2-normalizes the resulting [N,D] tensor. Different-dimensional
-outputs for heterogeneous objectives can use `NamedBranches` with explicit
-output/GT bindings. Without `modality_routes`, NamedBranches runs multiple heads on each input.
-With explicit `modality_routes`, it selects one configured branch per input group
-and restores original row order. ModalityEncoder likewise routes groups to heads.
-Routed NamedBranches currently rejects affine mounting: per-route whitening
-provenance and reconstruction are not yet supported.
-
-`feature_adapters` overrides the common feature selector by modality;
-`output_adapters` selects each head's descriptor. YAML can declare a local
-`modules` mapping and share components via `{ref: name}`. See the named branch
-and affine contracts in [API.md](API.md) for explicit BN sharing,
-postprocessing and reconstruction. No data-source name selects this behavior.
-
-A shared encoder is registered once; ordinary optimizer prefix groups can assign
-different learning rates to encoder and heads. Sharing also shares buffers: each
-group runs through that encoder, including its BN. This does not provide separate
-per-modality BN. Use independent encoders or explicit head modules when separate
-state is required. Prediction may contain a single modality.
+`NamedBranches` accepts constructed module pools in Python and component
+specifications in YAML. Reusing a pool key shares parameters and state. Runtime
+reuse additionally requires identical input objects and adapters within the same
+execution unit. The forward cache never persists across calls. GeoEncoder can
+serve as an encoder; pooled_descriptor selects its descriptor tuple element.
 
 `group_samples` supplies original-row class IDs, modalities and stable integer
 physical identities. `stack_samples` supplies the same facts with stacked inputs.

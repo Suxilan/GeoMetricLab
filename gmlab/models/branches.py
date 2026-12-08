@@ -1,6 +1,6 @@
 """Explicit named descriptor branches built from ordinary PyTorch modules."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -9,6 +9,7 @@ from torch import nn
 from torch.nn import functional as F
 
 from ..components import build_component, resolve_component
+from .branch_execution import execute_stage
 
 
 def pooled_descriptor(output: tuple) -> torch.Tensor:
@@ -164,28 +165,18 @@ def grouped_input_order(inputs: Mapping, modalities) -> torch.Tensor:
 
 
 class NamedBranches(nn.Module):
-    """Apply named descriptor heads to explicitly shared or independent encoders.
+    """Compose encoder -> head -> normalization -> postprocess with explicit sharing.
 
-    All encoders consume the same input. Each referenced encoder executes once,
-    in first-use branch order, then its optional adapter selects features. Each
-    branch executes its head, head adapter, normalization and postprocessor in
-    declaration order. Module pool references make sharing explicit and avoid
-    creating extra copies. feature_outputs maps output names to adapted encoder
-    features, e.g. {'spatial': 'shared'}; these outputs bypass descriptor heads.
+    Tensor inputs produce named branch outputs. Grouped inputs use modality_routes:
+    each modality maps to one branch (descriptor output) or a slot-to-branch map
+    (named outputs). All modalities declare the same slots; each output restores
+    original input row order [N,D]. Different slots may have different widths.
 
-    Without modality_routes, input groups do not select branches.
-    Outputs retain input row order and may have different descriptor widths.
-    PyTorch deduplicates shared parameters; state_dict retains ordinary module
-    pool paths. Reconstruct the same pool references before loading full state.
-
-    With modality_routes, grouped inputs contain inputs {modality: Tensor[Nm,...]}
-    (images is also accepted) and positions {modality: int64[Nm]}. Each modality
-    executes only its selected
-    branch; the result is one [N,D] Tensor restored to original row order. Missing
-    modalities are allowed; unused parameters need an explicit DDP policy during
-    training. Shared encoders/BN execute separately per group in input order,
-    never by concatenating groups. Native BatchNorm sample-count constraints
-    apply to each group. Feature outputs are unavailable in this mode.
+    execution_groups explicitly merges compatible modalities at selected stages.
+    Without it, shared parameters execute separately per modality. Within one
+    execution unit, identical module/adapter/input requests reuse stage outputs.
+    Caches live only inside one forward. Feature outputs are encoder Tensor rows,
+    available only without modality routing. No modality implies a retrieval role.
     """
 
     @property
@@ -198,7 +189,9 @@ class NamedBranches(nn.Module):
 
     @property
     def output_layout(self):
-        return "descriptor" if self.modality_routes else "named"
+        return (
+            "named" if not self.modality_routes or self._named_routes else "descriptor"
+        )
 
     def __init__(
         self,
@@ -211,7 +204,8 @@ class NamedBranches(nn.Module):
         encoder_adapters: Mapping[str, Callable] | None = None,
         head_adapters: Mapping[str, Callable] | None = None,
         feature_outputs: Mapping[str, str] | None = None,
-        modality_routes: Mapping[str, str] | None = None,
+        modality_routes: Mapping[str, str | Mapping[str, str]] | None = None,
+        execution_groups: Mapping[str, Sequence[Sequence[str]]] | None = None,
     ) -> None:
         super().__init__()
         self.encoders = _module_pool(encoders, "encoders")
@@ -255,13 +249,8 @@ class NamedBranches(nn.Module):
                 )
             self.branches[name] = branch
         self.modality_routes = dict(modality_routes or {})
-        for modality, branch in self.modality_routes.items():
-            if (
-                not isinstance(modality, str)
-                or not modality
-                or branch not in self.branches
-            ):
-                raise ValueError("Each modality route must name an existing branch")
+        self._routes, self._named_routes = self._validate_routes()
+        self.execution_groups = self._validate_execution_groups(execution_groups)
         # Functions select tensors; module adapters may also own trainable state.
         self.encoder_adapter_modules = _adapter_modules(self.encoder_adapters, self)
         self.head_adapter_modules = _adapter_modules(self.head_adapters, self)
@@ -281,77 +270,192 @@ class NamedBranches(nn.Module):
             ):
                 raise ValueError("Feature outputs must name an existing encoder")
 
-    def _descriptor(self, name: str, features: Any) -> torch.Tensor:
-        branch = self.branches[name]
-        descriptor, _ = run_descriptor_head(
-            features,
-            self.heads[branch.head],
-            output_adapter=self.head_adapters.get(branch.head),
-            normalization=self.normalizations[branch.normalization]
-            if branch.normalization is not None
-            else None,
-            postprocess=self.postprocessors[branch.postprocess]
-            if branch.postprocess is not None
-            else None,
-            normalize=branch.normalize,
-            dimension=branch.dimension,
-        )
-        return descriptor
+    def _validate_routes(self):
+        routes, named = {}, None
+        for modality, route in self.modality_routes.items():
+            if not isinstance(modality, str) or not modality:
+                raise ValueError("Modality names must be nonempty strings")
+            is_named = isinstance(route, Mapping)
+            if named is not None and named != is_named:
+                raise ValueError("Cannot mix single and named modality routes")
+            named = is_named
+            slots = dict(route) if is_named else {"descriptor": route}
+            if not slots or any(
+                not isinstance(name, str) or not name for name in slots
+            ):
+                raise ValueError("Named modality routes need nonempty slot names")
+            if any(
+                not isinstance(name, str) or name not in self.branches
+                for name in slots.values()
+            ):
+                raise ValueError("Each modality route must name an existing branch")
+            if routes and set(slots) != set(next(iter(routes.values()))):
+                raise ValueError("Modalities must expose identical output slots")
+            routes[modality] = slots
+        return routes, named
 
-    def _routed_forward(self, inputs: Mapping) -> torch.Tensor:
-        order = grouped_input_order(inputs, self.modality_routes)
-        groups = inputs.get("inputs", inputs.get("images"))
-        descriptors = []
-        for modality, value in groups.items():
-            branch_name = self.modality_routes[modality]
-            branch = self.branches[branch_name]
-            features = self.encoders[branch.encoder](value)
-            adapter = self.encoder_adapters.get(branch.encoder)
-            if adapter is not None:
-                features = adapter(features)
-            descriptor = self._descriptor(branch_name, features)
-            if len(descriptor) != len(value):
-                raise ValueError("Routed descriptors must retain input rows")
-            descriptors.append(descriptor)
-        if len({value.shape[1] for value in descriptors}) != 1:
-            raise ValueError("Routed descriptors must share one embedding dimension")
-        output = torch.cat(descriptors)
-        return output[order.to(output.device)]
+    def _validate_execution_groups(self, specification):
+        if specification is None:
+            return {}
+        if not self.modality_routes:
+            raise ValueError("execution_groups requires modality_routes")
+        fields = {
+            "encoders": "encoder",
+            "heads": "head",
+            "normalizations": "normalization",
+            "postprocessors": "postprocess",
+        }
+        if not isinstance(specification, Mapping) or set(specification) - fields.keys():
+            raise ValueError("Unknown execution_groups stage")
+        result = {}
+        for stage, groups in specification.items():
+            if isinstance(groups, (str, bytes)) or not isinstance(groups, Sequence):
+                raise ValueError("Execution groups must be sequences")
+            seen, validated = set(), []
+            for group in groups:
+                if isinstance(group, (str, bytes)) or not isinstance(group, Sequence):
+                    raise ValueError("Each execution group must be a modality sequence")
+                if (
+                    any(not isinstance(name, str) for name in group)
+                    or len(group) < 2
+                    or len(set(group)) != len(group)
+                ):
+                    raise ValueError("An execution group needs >=2 unique modalities")
+                if set(group) - self._routes.keys() or seen & set(group):
+                    raise ValueError(
+                        "Execution groups have unknown or overlapping modalities"
+                    )
+                seen.update(group)
+                for slot in next(iter(self._routes.values())):
+                    references = [
+                        getattr(self.branches[self._routes[name][slot]], fields[stage])
+                        for name in group
+                    ]
+                    if references[0] is None or len(set(references)) != 1:
+                        raise ValueError(
+                            f"Execution group {stage}/{slot} requires identical module references"
+                        )
+                validated.append(tuple(group))
+            result[stage] = tuple(validated)
+        return result
+
+    def _stage(self, stage, values, routes, sizes):
+        field = {
+            "encoders": "encoder",
+            "heads": "head",
+            "normalizations": "normalization",
+            "postprocessors": "postprocess",
+        }[stage]
+        pool = getattr(self, stage)
+        adapters = (
+            self.encoder_adapters
+            if stage == "encoders"
+            else self.head_adapters
+            if stage == "heads"
+            else {}
+        )
+        requests = {}
+        for modality, slots in routes.items():
+            for slot, name in slots.items():
+                reference = getattr(self.branches[name], field)
+                requests[modality, slot] = (
+                    None if reference is None else pool[reference],
+                    adapters.get(reference),
+                )
+        return execute_stage(
+            values, requests, self.execution_groups.get(stage, ()), sizes
+        )
+
+    def _forward_branches(self, groups, routes):
+        sizes = {name: len(value) for name, value in groups.items()}
+        values = {
+            (modality, slot): groups[modality]
+            for modality, slots in routes.items()
+            for slot in slots
+        }
+        requests = {
+            (modality, slot): (
+                self.encoders[self.branches[name].encoder],
+                self.encoder_adapters.get(self.branches[name].encoder),
+            )
+            for modality, slots in routes.items()
+            for slot, name in slots.items()
+        }
+        for output, reference in self.feature_outputs.items():
+            values[None, output] = groups[None]
+            requests[None, output] = (
+                self.encoders[reference],
+                self.encoder_adapters.get(reference),
+            )
+        encoded = execute_stage(
+            values, requests, self.execution_groups.get("encoders", ()), sizes
+        )
+        features = {output: encoded[None, output] for output in self.feature_outputs}
+        values = self._stage("heads", encoded, routes, sizes)
+        for (modality, slot), value in values.items():
+            branch = self.branches[routes[modality][slot]]
+            self._validate_descriptor(value, sizes[modality])
+            if branch.dimension is not None and value.shape[1] != branch.dimension:
+                raise ValueError(
+                    "Descriptor head output differs from its declared dimension"
+                )
+        values = self._stage("normalizations", values, routes, sizes)
+        values = self._stage("postprocessors", values, routes, sizes)
+        for row, value in values.items():
+            modality, slot = row
+            self._validate_descriptor(value, sizes[modality])
+            if self.branches[routes[modality][slot]].normalize:
+                values[row] = F.normalize(value, dim=-1)
+        return values, features
+
+    @staticmethod
+    def _validate_descriptor(value, count):
+        if (
+            not torch.is_tensor(value)
+            or value.ndim != 2
+            or not value.is_floating_point()
+            or len(value) != count
+        ):
+            raise ValueError("Descriptor stages must retain floating [N,D] rows")
 
     def forward(
         self, inputs: torch.Tensor | Mapping
     ) -> dict[str, torch.Tensor] | torch.Tensor:
         if self.modality_routes:
-            if not isinstance(inputs, Mapping):
-                raise ValueError("Routed branches require grouped inputs and positions")
-            return self._routed_forward(inputs)
-        if not isinstance(inputs, torch.Tensor) or inputs.ndim < 1:
-            raise ValueError("NamedBranches expects an input Tensor with a batch axis")
-        features = {}
-
-        def encoded(name: str) -> Any:
-            if name not in features:
-                output = self.encoders[name](inputs)
-                adapter = self.encoder_adapters.get(name)
-                features[name] = adapter(output) if adapter is not None else output
-            return features[name]
-
+            order = grouped_input_order(inputs, self.modality_routes)
+            groups = inputs.get("inputs", inputs.get("images"))
+            routes = {name: self._routes[name] for name in groups}
+        else:
+            if not torch.is_tensor(inputs) or inputs.ndim < 1:
+                raise ValueError(
+                    "NamedBranches expects an input Tensor with a batch axis"
+                )
+            groups, routes = (
+                {None: inputs},
+                {None: {name: name for name in self.branches}},
+            )
+            order = None
+        values, features = self._forward_branches(groups, routes)
         outputs = {}
-        for name, branch in self.branches.items():
-            descriptor = self._descriptor(name, encoded(branch.encoder))
-            if descriptor.ndim != 2 or len(descriptor) != len(inputs):
-                raise ValueError(f"Branch {name} must retain input rows as [N,D]")
-            outputs[name] = descriptor
-        for name, reference in self.feature_outputs.items():
-            value = encoded(reference)
+        for slot in next(iter(routes.values())):
+            chunks = [values[name, slot] for name in groups]
+            if len({value.shape[1] for value in chunks}) != 1:
+                raise ValueError(
+                    "Routed descriptors must share one embedding dimension per slot"
+                )
+            output = torch.cat(chunks) if order is not None else chunks[0]
+            outputs[slot] = (
+                output[order.to(output.device)] if order is not None else output
+            )
+        for name, value in features.items():
             if (
-                not isinstance(value, torch.Tensor)
+                not torch.is_tensor(value)
                 or value.ndim < 1
                 or len(value) != len(inputs)
             ):
-                raise ValueError(f"Feature output {name} must retain input rows")
+                raise ValueError("Feature output must retain input Tensor rows")
             outputs[name] = value
-        return outputs
+        return outputs if self.output_layout == "named" else outputs["descriptor"]
 
 
 def _build_pool(specifications: Mapping | None) -> dict[str, nn.Module]:
@@ -379,7 +483,8 @@ def build_named_branches(
     encoder_adapters: Mapping | None = None,
     head_adapters: Mapping | None = None,
     feature_outputs: Mapping[str, str] | None = None,
-    modality_routes: Mapping[str, str] | None = None,
+    modality_routes: Mapping[str, str | Mapping[str, str]] | None = None,
+    execution_groups: Mapping[str, Sequence[Sequence[str]]] | None = None,
 ) -> NamedBranches:
     """Build each local module pool once; branch references express YAML sharing."""
     return NamedBranches(
@@ -392,4 +497,5 @@ def build_named_branches(
         head_adapters=_build_adapters(head_adapters),
         feature_outputs=feature_outputs,
         modality_routes=modality_routes,
+        execution_groups=execution_groups,
     )

@@ -867,9 +867,9 @@ inject another soft-loss module without changing data or communication.
 
 ### Model composition and observed-relation diagnostics
 
-Existing `GeoEncoder`, `NamedBranches` and `ModalityEncoder` can compose one
+Existing `GeoEncoder` and `NamedBranches` can compose one
 aggregator per modality followed by configurable q/k endpoints. Put the aggregator
-in the branch encoder, use `descriptor_features` as its adapter, and put endpoints
+in the branch encoder, use `pooled_descriptor` as its adapter, and put endpoints
 in branch heads. Shared encoder computation is cached within that forward.
 `Affine(initialization="identity")` initializes a square native Linear to identity
 and its bias to zero. Endpoints may use other registered heads; no width, rank,
@@ -964,3 +964,45 @@ combined with binary modality policies or exclude_same_image; this combination
 raises rather than silently ignoring a policy. Use labels or prepared relations
 when applying those policies. Scope-derived integer scene_ids identify physical
 identity domains; they do not assert scene mutual exclusion or geometric GT.
+
+
+### Named branch execution and modality output slots
+
+NamedBranches is the composable model container; GeoEncoder is the simple
+single-tower entry. Its fixed stages are encoder, head, normalization and
+postprocess, followed by optional per-branch L2. Each pool entry is instantiated
+once. With Tensor inputs, every declared branch returns a named output. With
+grouped inputs, modality_routes supports either modality -> branch (one [N,D]
+Tensor) or modality -> {slot: branch} (named [N,Dslot] Tensors). Route forms cannot
+be mixed; all declared modalities must expose the same nonempty slot names.
+Widths must agree across present modalities per slot. Original row positions are
+restored independently for every output. Missing modalities execute nothing.
+
+execution_groups is an optional mapping from encoders/heads/normalizations/
+postprocessors to disjoint modality groups. Every group contains at least two
+unique declared modalities and requires identical module keys per output slot.
+Adapters follow module keys, so grouped requests use identical adapters too.
+Unlisted modalities execute individually; absent group members are omitted.
+Merged inputs require identical trailing shapes, dtypes and devices; structured
+encoder features may use matching Tensor trees with aligned batch-axis leaves.
+No automatic resize/cast or fabricated missing rows occurs.
+
+Parameter sharing alone leaves separate per-modality calls. A normalization group
+explicitly requests mixed BN; without it a shared BN uses multiple calls and ONE
+shared running-state buffer, not independent modality running statistics. Native
+BN singleton constraints remain. SyncBN requires matching collective schedules
+across ranks; arbitrary missing-modality schedules are not automatically repaired.
+
+Each stage caches results inside the current forward only. Reuse requires the
+same module instance, adapter and actual upstream input objects within the same
+execution unit. Thus shared encoder/head requests for q/k reuse work, while a
+shared head on different encoder outputs executes separately. Identical input
+requests also reuse stateful/stochastic modules: BN updates and dropout sampling
+occur once per reused invocation. This is an intentional change from repeated
+branch calls. Use distinct modules when independent executions are required.
+
+The removed modality container's checkpoints need explicit downstream state-path
+migration; no alias loader or silent model conversion is supplied. New recipes
+reconstruct ordinary NamedBranches pool paths. Existing whitening assembly still
+supports GeoEncoder and unrouted NamedBranches only; routed stream provenance
+remains outside that stable mounting contract.

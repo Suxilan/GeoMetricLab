@@ -5,19 +5,21 @@ pipeline:
   modalities: [satellite, drone]
 
 model:
-  type: ModalityEncoder
-  encoder:
-    type: GeoEncoder
-    backbone:
-      type: ResNet
-      backbone_name: resnet18
-      pretrained: false
-      crop_last_block: false
-    use_bn: false
-    whitening: true
-    whitening_dim: 128
-    final_norm: false
-  feature_adapter: descriptor_features
+  type: NamedBranches
+  encoders:
+    shared:
+      type: GeoEncoder
+      backbone:
+        type: ResNet
+        backbone_name: resnet18
+        pretrained: false
+        crop_last_block: false
+      use_bn: false
+      whitening: true
+      whitening_dim: 128
+      final_norm: false
+  encoder_adapters:
+    shared: pooled_descriptor
   heads:
     satellite:
       type: Linear
@@ -27,7 +29,18 @@ model:
       type: Linear
       in_features: 128
       out_features: 64
-  normalize: true
+  branches:
+    satellite:
+      encoder: shared
+      head: satellite
+      normalize: true
+    drone:
+      encoder: shared
+      head: drone
+      normalize: true
+  modality_routes:
+    satellite: satellite
+    drone: drone
 
 loss:
   type: GeoMetricLoss
@@ -43,7 +56,7 @@ optimizer:
   lr: 0.0001
   groups:
   - prefixes:
-    - model.encoder
+    - model.encoders.shared
     lr: 1.0e-05
   - prefixes:
     - model.heads

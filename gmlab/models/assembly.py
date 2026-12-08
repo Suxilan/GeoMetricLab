@@ -39,7 +39,10 @@ def build_affine(
 
 
 def _mounting_layout(model: nn.Module, outputs) -> tuple[str, dict[str, int], object]:
-    """Describe only known forwards, retaining legacy checkpoint registration."""
+    """Describe single-tower or unrouted pool forwards for affine mounting.
+
+    Routed modality slots require their own provenance and are not inferred here.
+    """
     from .geoencoder import (
         GeoEncoder,
         build_geoencoder,

@@ -73,6 +73,10 @@ class SoftSigmoidLoss(nn.Module):
     pos_neg_balanced averages active target partitions. per_modality_pair first
     averages sample-weighted pairs per ordered modality pair, then combines those
     groups with modality weights (once, rather than weighting group counts).
+    per_modality_pair_row_sum instead sums valid weighted columns per query,
+    averages queries with at least one active pair inside each ordered group,
+    and combines groups with the same modality-weighted mean. It scales both
+    positive and negative contributions with the observed candidate count.
     Unspecified modality pairs default to zero with a mapping, otherwise one.
     All reports are detached; empty loss retains both streams and parameters.
     """
@@ -97,6 +101,7 @@ class SoftSigmoidLoss(nn.Module):
             "mean",
             "per_row",
             "per_modality_pair",
+            "per_modality_pair_row_sum",
             "pos_neg_balanced",
         }:
             raise ValueError("Unknown soft sigmoid reduction")
@@ -241,8 +246,11 @@ class SoftSigmoidLoss(nn.Module):
             raise ValueError("ref_modalities must contain R nonempty strings")
         if not torch.isfinite(query).all() or not torch.isfinite(key).all():
             raise ValueError("Descriptor streams must be finite")
-        if self.reduction == "per_modality_pair" and modalities is None:
-            raise ValueError("per_modality_pair requires modalities")
+        if (
+            self.reduction in {"per_modality_pair", "per_modality_pair_row_sum"}
+            and modalities is None
+        ):
+            raise ValueError(f"{self.reduction} requires modalities")
         with torch.autocast(query.device.type, enabled=False):
             q, k = query.float(), key.float()
             if self.normalize:
@@ -374,7 +382,13 @@ class SoftSigmoidLoss(nn.Module):
                         )
                         mask = active & rows[:, None] & cols[None, :]
                         if mask.any():
-                            means.append(mean(mask, weights))
+                            if self.reduction == "per_modality_pair_row_sum":
+                                row_losses = (
+                                    (losses * weights).masked_fill(~mask, 0).sum(dim=1)
+                                )
+                                means.append(row_losses[mask.any(dim=1)].mean())
+                            else:
+                                means.append(mean(mask, weights))
                             group_weights.append(modal[mask].mean())
                 group_weights = torch.stack(group_weights)
                 loss = (torch.stack(means) * group_weights).sum() / group_weights.sum()

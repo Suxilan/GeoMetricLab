@@ -1056,3 +1056,22 @@ named_parameters for exact model-specific paths. freeze_parameters and optimizer
 group prefixes keep their existing behavior; switching adapters never unfreezes a
 user-frozen parameter. Merely grouping by a view prefix does not isolate that
 adapter, because each view references the entire shared backbone.
+
+
+### Candidate-count-sensitive sigmoid reduction
+
+SoftSigmoidLoss additionally accepts reduction="per_modality_pair_row_sum".
+For each ordered modality group g, let A_g be query rows with at least one known,
+eligible, positive-weight candidate; let a_ij be sample/pair weights. It computes
+R_g = (1 / |A_g|) * sum_i_in_A_g sum_j_active a_ij * BCE_ij,
+then L = sum_g(w_g * R_g) / sum_g(w_g) over nonempty groups, using the same
+modality-group weights as per_modality_pair. No within-row denominator divides
+by candidate count or pair-weight sum. Both positive and negative contributions
+therefore scale with the observed candidate count. This is a distinct explicit
+objective: duplicating otherwise identical candidate columns doubles its loss
+and query gradient, while per_modality_pair is unchanged. Empty groups are
+omitted; an entirely empty mask returns a connected zero for both streams and
+all loss parameters. FP32 autocast-disabled math, unknown-edge exclusion,
+calibration and zero-weight handling retain their existing contracts. Existing
+reduction defaults and prior modes are unchanged. Query/reference modality lists
+are required (separate ref_modalities for rectangular candidates).

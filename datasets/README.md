@@ -152,3 +152,17 @@ Save this in `datasets/train/my_dataset.py` and configure
 Use `collate_fn: stack_samples` and an image transform with the
 [metric base](../config/gmlab/metric/README.md).
 Choose batches containing positives for your loss.
+
+
+### Supervision facts and model input layouts
+
+`stack_samples` and `group_samples` emit the same aligned node facts: optional
+labels, opaque modalities and integer scene_ids/sample_ids. Original scoped
+physical identities remain available as sample_keys. Stack/group changes only
+model input layout; repeated exposures retain their identity and row order.
+The training adapters pass labels as native PML inputs and other facts through
+supervision. Data collators do not choose positive/negative candidates.
+Configure independent positive_modality_pairs and negative_modality_pairs on
+MetricObjective (null: unrestricted; []: disabled; list: ordered pairs).
+Physical duplicate exclusion is an explicit objective policy for plain IDs.
+The previous group_cross_modal_samples policy collator has been removed.

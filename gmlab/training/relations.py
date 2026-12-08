@@ -3,7 +3,7 @@
 import torch
 
 from ..utils.distributed import check_rank_consistency
-from .candidates import bind_relations, apply_candidate_policy, filter_modality_pairs
+from .candidates import bind_relations, apply_candidate_policy
 from pytorch_metric_learning.utils import loss_and_miner_utils as lmu
 
 
@@ -60,7 +60,6 @@ def prepare_relation_candidates(
     modalities=None,
     labels=None,
     labels_scope="global",
-    modality_pairs=None,
 ):
     """Bind aligned [M,D] streams, gather ranks, resolve GT and apply identity policy.
 
@@ -95,4 +94,4 @@ def prepare_relation_candidates(
             positive=positive, negative=negative, known=positive | negative
         )
         batch = apply_candidate_policy(batch, False)
-    return filter_modality_pairs(batch, modality_pairs)
+    return batch

@@ -7,6 +7,7 @@ from typing import Any
 import torch
 
 from .identities import integer_tensor
+from .relations import stable_id
 
 
 def validate_modality(value: Any) -> str:
@@ -19,7 +20,8 @@ def validate_modality(value: Any) -> str:
 def validate_sample_row(row: Mapping[str, Any]) -> dict[str, Any]:
     """Validate one input row while retaining independent physical identity.
 
-    sample_id is (source scope, physical ID). Repeated exposures may share it;
+    sample_id is (source scope, physical ID), or an integer with scene_id.
+    Repeated exposures may share it;
     class labels and Dataset indices do not substitute for physical IDs. Extra
     annotations are preserved without inferring pairing, sequence or validity.
     """
@@ -28,19 +30,30 @@ def validate_sample_row(row: Mapping[str, Any]) -> dict[str, Any]:
     result = dict(row)
     result["modality"] = validate_modality(row.get("modality"))
     identity = row.get("sample_id")
-    if not isinstance(identity, tuple) or len(identity) != 2:
-        raise ValueError("sample_id must be a (source_scope, physical_id) tuple")
-    scope, physical_id = identity
-    if not isinstance(scope, str) or not scope:
-        raise ValueError("sample_id source scope must be a nonempty string")
-    if isinstance(physical_id, bool) or not isinstance(physical_id, (str, Integral)):
-        raise ValueError("sample_id physical ID must be a string or integer")
-    if isinstance(physical_id, str) and not physical_id:
-        raise ValueError("sample_id physical ID must be nonempty")
-    result["sample_id"] = (
-        scope,
-        int(physical_id) if isinstance(physical_id, Integral) else physical_id,
-    )
+    if isinstance(identity, tuple) and len(identity) == 2:
+        scope, physical_id = identity
+        if not isinstance(scope, str) or not scope:
+            raise ValueError("sample_id source scope must be a nonempty string")
+        if isinstance(physical_id, bool) or not isinstance(
+            physical_id, (str, Integral)
+        ):
+            raise ValueError("sample_id physical ID must be a string or integer")
+        if isinstance(physical_id, str) and not physical_id:
+            raise ValueError("sample_id physical ID must be nonempty")
+        result["sample_id"] = (
+            scope,
+            int(physical_id) if isinstance(physical_id, Integral) else physical_id,
+        )
+    else:
+        if "scene_id" not in row:
+            raise ValueError(
+                "sample_id must be a (source_scope, physical_id) tuple or have scene_id"
+            )
+        for field in ("scene_id", "sample_id"):
+            value = integer_tensor(row[field], name=field)
+            if value.ndim:
+                raise ValueError(f"{field} must be an integer scalar")
+            result[field] = int(value)
     if "label" in row:
         label = integer_tensor(row["label"], name="label")
         if label.ndim:
@@ -70,6 +83,28 @@ def _flatten_samples(batch: Sequence[Mapping[str, Any]]):
             item_indices.append(int(index))
             item_positions.append(item_position)
     return rows, item_indices, item_positions
+
+
+def _node_identities(rows):
+    """Encode physical identities independently of labels and Dataset positions."""
+    scenes, samples = [], []
+    for row in rows:
+        identity = row["sample_id"]
+        if isinstance(identity, tuple):
+            scope, value = identity
+            scenes.append(stable_id(scope))
+            if isinstance(value, str):
+                value = stable_id("str:" + value)
+            elif value < 0:
+                value = stable_id("int:" + str(value))
+            samples.append(value)
+        else:
+            scenes.append(row["scene_id"])
+            samples.append(identity)
+    return {
+        "scene_ids": integer_tensor(scenes, name="scene_ids"),
+        "sample_ids": integer_tensor(samples, name="sample_ids"),
+    }
 
 
 def _collate_samples(batch, *, grouped):
@@ -106,7 +141,8 @@ def _collate_samples(batch, *, grouped):
             [names.index(name) for name in modalities], dtype=torch.long
         ),
         "positions": positions,
-        "sample_ids": [row["sample_id"] for row in rows],
+        "sample_keys": [row["sample_id"] for row in rows],
+        **_node_identities(rows),
         "item_indices": torch.tensor(item_indices, dtype=torch.long),
         "item_positions": torch.tensor(item_positions, dtype=torch.long),
         "row_metadata": [
@@ -130,7 +166,8 @@ def stack_samples(batch: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Stack canonical groups as [N,...], preserving row order and duplicates.
 
     modality_ids index the returned batch-local modality_names vocabulary. Stable
-    modality names, physical sample_ids and Dataset item_indices remain separate.
+    modality names, integer physical identities and Dataset indices remain separate.
+    Original scoped identities are retained in sample_keys.
     item_positions [N] identifies the batch item occurrence for each row, even
     when multiple sampled items have the same Dataset index.
     """
@@ -149,33 +186,6 @@ def group_samples(batch: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
 # Public collator output layout, consumed by training assembly.
 stack_samples.batch_format = "stacked_id"
 group_samples.batch_format = "modality_id"
-
-
-def cross_modality_pairs(labels: torch.Tensor, modalities: Sequence[str]):
-    """Build directed ID pairs across modalities in the supplied row order.
-
-    These are static within-batch candidates; no embedding mining or communication
-    occurs. Equal IDs form positives, different IDs form negatives.
-    """
-    if labels.ndim != 1 or len(labels) != len(modalities):
-        raise ValueError("Labels and modalities must share row order")
-    vocabulary = {name: index for index, name in enumerate(dict.fromkeys(modalities))}
-    ids = torch.tensor([vocabulary[name] for name in modalities], device=labels.device)
-    eligible = ids[:, None] != ids[None, :]
-    same_class = labels[:, None] == labels[None, :]
-    return (*torch.where(eligible & same_class), *torch.where(eligible & ~same_class))
-
-
-def group_cross_modal_samples(batch: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    """Group canonical inputs and restrict static ID pairs to distinct modalities."""
-    result = group_samples(batch)
-    result["indices_tuple"] = cross_modality_pairs(
-        result["labels"], result["modalities"]
-    )
-    return result
-
-
-group_cross_modal_samples.batch_format = "modality_id"
 
 
 def image_batch(batch: Mapping[str, Any]) -> tuple[torch.Tensor, dict]:

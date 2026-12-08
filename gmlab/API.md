@@ -78,7 +78,7 @@ Recipes reference them by Python path, for example
 root. Your own installed readers can use their package paths in the same way.
 The core library contains shared [dataset utilities](datasets/README.md), not
 dataset-specific registrations. Collators use the built-in names `stack_samples`,
-`group_cross_modal_samples` or `modality_collate`.
+`group_samples` or `modality_collate`.
 
 `data.train.sources` declares independent training datasets, loaders, losses and
 optional `adapters.batch`/`adapters.embedding` overrides. Source names are route
@@ -807,7 +807,7 @@ for collate and its authoritative resolver; the source key distinguishes views.
 The graph and sampler stay unchanged, allowing the same sampled images across
 supervision-view comparisons.
 
-`MetricObjective("CircleLoss", modality_pairs=["m1->m2", "m2->m1"])` accepts
+`MetricObjective("CircleLoss", positive_modality_pairs=["m1->m2", "m2->m1"])` accepts
 aligned `query/key [M,D]`, `labels [M]`, optional `scene_ids/sample_ids [M]`, and
 `modalities` of length M. It uses PML's native label-pair construction, native loss
 and common candidate gather/miner path. Nonnegative equal labels give positives;
@@ -818,9 +818,15 @@ Supply both physical identity vectors to exclude duplicates across rows/ranks.
 The original single-stream labels path retains native PML semantics. Explicit
 ID candidates cannot be mixed with relation GT or explicit tuples in one call;
 class-only objectives without pair-candidate support reject this adapter.
-`modality_pairs` is also available on `DirectedRelationObjective`. Omitted pairs
-are excluded after GT lookup and identity policy; omitted configuration keeps all
-pairs. Candidate eligibility does not reinterpret GT.
+Binary `positive_modality_pairs` and `negative_modality_pairs` independently
+restrict the corresponding GT candidates: None is unrestricted, [] disables that
+polarity, and a list selects ordered src->dst pairs. Removed positives never
+become negatives. Raw known/scores remain unchanged by binary eligibility.
+`DirectedRelationObjective.modality_pairs` independently restricts continuous
+observations; None is unrestricted and [] disables every continuous pair. Empty
+eligibility itself does not require modality metadata; injected losses may impose
+their own modality requirements. Nonempty lists require names.
+The former binary `modality_pairs` keyword has been removed.
 
 ### Ordered-pair sigmoid calibration
 
@@ -892,3 +898,69 @@ backends or require a second Lightning installation. Normal `runtime.fit` owns
 run finalization, including checkpoint/resume; `mode="offline"` can verify this
 same logging path without online uploads. Runtime development mode still disables
 logging and therefore does not validate this integration.
+
+
+### Layout-independent facts and candidate audit
+
+`stack_samples` and `group_samples` retain the same original row order. Both
+return labels when supplied, modalities, and signed-int64 scene_ids/sample_ids.
+Scoped `(scope, physical_id)` identities produce a stable scope hash and a stable
+sample code (nonnegative integers retain their value; strings and scoped negative
+integers are type-tagged before hashing). Explicit integer row scene_id/sample_id
+are also accepted; negative explicit values denote unknown identity. Original
+identities remain in sample_keys. Dataset item indices never substitute for GT
+or physical identity. Existing raw-reader/inference identity contracts stay local
+to their collators.
+
+`stacked_id_batch` and `modality_id_batch` pass labels directly and optional
+modalities/scene_ids/sample_ids/relations/scores through a supervision mapping.
+They also preserve an existing supervision mapping, rejecting duplicate fields.
+`MetricObjective.supervision_keys` selects relations, modalities, scene_ids and
+sample_ids through GeoMetricLoss; labels remain the native argument. Explicit
+BoundObjective bindings can select independent GT for different objectives.
+Candidate selection no longer belongs to data adapters: cross_modal_id_batch,
+cross_modality_pairs and group_cross_modal_samples have been removed.
+
+Plain single-stream labels with both binary policies None and
+exclude_same_image=False keep the native PML path. Merely supplying metadata
+never forces a square relation allocation or changes class-only loss behavior.
+exclude_same_image=True opts into physical identity exclusion and requires both
+identity vectors. Binary filtering, dual streams and relation candidates already
+exclude known equal physical images. Pair-based filtering on a class-only loss
+fails explicitly. Self row pairs are excluded in candidate adapters.
+
+Both objectives expose last_candidate_audit, reset at call entry. It is an ordinary
+mapping of detached Python integer snapshots, never retained tensors or loss
+terms. Stage keys are pre_filter, post_filter, pre_miner and post_miner. Pre-filter
+means legal GT candidates AFTER authoritative lookup, exclusivity and identity
+exclusion; post-filter means objective eligibility. Pre-miner equals post-filter;
+without mining, post-miner equals pre-miner. Pair/triplet miner outputs count
+unique directed pairs, not triplet occurrences. Native labels are counted with
+O(N) storage; classification counts describe ID candidate facts, not a claim that
+a class loss evaluates those pairs.
+
+Binary stage keys are positive_pairs and negative_pairs. With modality metadata,
+keys also include intra_modal_positive_pairs, cross_modal_positive_pairs,
+intra_modal_negative_pairs and cross_modal_negative_pairs. Gathered candidates
+also report intra_rank_positive_pairs, cross_rank_positive_pairs,
+intra_rank_negative_pairs and cross_rank_negative_pairs. Rank ownership addresses
+the current step only, including variable local batch sizes. Native local labels
+also report rank-zero ownership. No cross-batch cache is involved.
+
+Continuous audit uses known_pairs and, when metadata is available,
+intra_modal_known_pairs/cross_modal_known_pairs and
+intra_rank_known_pairs/cross_rank_known_pairs. It counts eligible observations
+without imposing binary thresholds; loss weights and calibration remain separate
+math inputs, so these counts may exceed a loss's positive-weight active_pairs.
+Existing scalar report names remain unchanged; inspect the structured audit on
+the objective directly. For two IDs with one image per each of two modalities,
+all-ID supervision has 4 directed positives and 8 directed negatives. Selecting
+both cross-modal directions still has 4 positives (2 unordered pairs); selecting
+one direction has 2 positives. This audit always reports directed counts.
+
+
+Explicit indices_tuple already defines candidate eligibility and cannot be
+combined with binary modality policies or exclude_same_image; this combination
+raises rather than silently ignoring a policy. Use labels or prepared relations
+when applying those policies. Scope-derived integer scene_ids identify physical
+identity domains; they do not assert scene mutual exclusion or geometric GT.

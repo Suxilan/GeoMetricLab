@@ -48,15 +48,7 @@ class CandidateCollectives(MetricCollectives):
             )
         )
         modalities = batch.modalities
-        if modalities is not None and self.active:
-            # Strings need an object primitive; runtime tensor gather cannot
-            # represent arbitrary opaque names without a shared vocabulary.
-            parts = gather_objects(modalities)
-            modalities = broadcast_object(
-                tuple(name for part in parts for name in part)
-                if self.rank == 0
-                else None
-            )
+        modalities = self.modality_names(modalities)
         labels = None
         if batch.labels is not None:
             parts = self.gather_variable(batch.labels, sizes)
@@ -72,6 +64,24 @@ class CandidateCollectives(MetricCollectives):
             scores,
             modalities,
             labels,
+            self.rank_ids(sizes, embeddings.device),
+        )
+
+    def modality_names(self, names):
+        """Gather opaque names in the same rank/row order as tensor candidates."""
+        if names is None or not self.active:
+            return names
+        parts = gather_objects(names)
+        return broadcast_object(
+            tuple(name for part in parts for name in part) if self.rank == 0 else None
+        )
+
+    @staticmethod
+    def rank_ids(sizes, device):
+        """Return same-step candidate ownership, including unequal rank counts."""
+        return torch.repeat_interleave(
+            torch.arange(len(sizes), device=device),
+            torch.tensor(sizes, device=device),
         )
 
     def ids(

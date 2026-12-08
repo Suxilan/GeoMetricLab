@@ -33,7 +33,9 @@ loss:
   type: GeoMetricLoss
   primary_objective:
     type: MetricObjective
-    distributed: false
+    distributed: true
+    positive_modality_pairs: [satellite->drone, drone->satellite]
+    negative_modality_pairs: null
 
 
 optimizer:
@@ -86,7 +88,7 @@ data:
       batch_size: 4
       shuffle: true
       num_workers: 4
-      collate_fn: group_cross_modal_samples
+      collate_fn: group_samples
   valid:
     sources:
       drone2satellite:

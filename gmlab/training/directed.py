@@ -14,7 +14,8 @@ from ..losses.soft_sigmoid import (
 )
 from ..utils.distributed import check_rank_consistency
 from .collectives import CandidateCollectives
-from .candidates import validate_modality_pairs
+from .candidates import validate_modality_pairs, filter_modality_pairs
+from .candidate_audit import continuous_candidate_audit, audit_stages
 from .metric import validate_metric_inputs
 from .relations import bind_relation_resolver, prepare_relation_candidates
 
@@ -65,6 +66,7 @@ class DirectedRelationObjective(ContextualLoss):
         )
         validate_modality_weights(modality_pair_weights, self.default_pair_weight)
         self.last_pair_shape = None
+        self.last_candidate_audit = {}
 
     def bind_relation_resolver(self, resolver):
         """Bind a source-scoped full-scene query, including through BoundObjective."""
@@ -89,6 +91,7 @@ class DirectedRelationObjective(ContextualLoss):
         by world size. Independent use falls back to PyTorch communication;
         Lightning-managed steps inherit their public all_gather binding.
         """
+        self.last_candidate_audit = {}
         collectives = CandidateCollectives(self.distributed, gather_fn)
         error, signature = None, None
         try:
@@ -119,8 +122,7 @@ class DirectedRelationObjective(ContextualLoss):
                     raise ValueError("modalities must contain M nonempty strings")
                 modalities = tuple(modalities)
             if (
-                self.modality_pair_weights is not None
-                or self.modality_pairs is not None
+                self.modality_pair_weights is not None or bool(self.modality_pairs)
             ) and modalities is None:
                 raise ValueError("Configured modality weights require modalities")
             if pair_weights is not None and (
@@ -157,8 +159,15 @@ class DirectedRelationObjective(ContextualLoss):
             key=key,
             scores=scores,
             modalities=modalities,
-            modality_pairs=self.modality_pairs,
         )
+        before = continuous_candidate_audit(
+            batch.known, batch.modalities, batch.rank_ids
+        )
+        batch = filter_modality_pairs(batch, self.modality_pairs)
+        after = continuous_candidate_audit(
+            batch.known, batch.modalities, batch.rank_ids
+        )
+        self.last_candidate_audit = audit_stages(before, after)
         modal = None
         if self.modality_pair_weights is not None or self.default_pair_weight != 1:
             modal = modality_weights(

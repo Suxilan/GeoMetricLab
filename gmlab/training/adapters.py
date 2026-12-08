@@ -103,6 +103,31 @@ def modality_image_batch(batch: Mapping) -> tuple[dict, dict]:
     return inputs, {"num_images": count, "index": indices, **metadata}
 
 
+def _id_supervision(batch):
+    """Keep named facts separate from native labels, independent of input layout."""
+    facts = dict(batch.get("supervision", {}))
+    for name in ("modalities", "scene_ids", "sample_ids", "relations", "scores"):
+        if name in batch:
+            # Legacy image collates may expose raw tuple identities as sample_ids.
+            # They remain metadata until a collator provides integer identities.
+            if (
+                name == "sample_ids"
+                and "scene_ids" not in batch
+                and isinstance(batch[name], (list, tuple))
+                and any(isinstance(identity, tuple) for identity in batch[name])
+            ):
+                continue
+            if name in facts:
+                raise ValueError(f"Duplicate supervision field: {name}")
+            facts[name] = batch[name]
+    targets = {"labels": batch["labels"]}
+    if "indices_tuple" in batch:
+        targets["indices_tuple"] = batch["indices_tuple"]
+    if facts:
+        targets["supervision"] = facts
+    return targets
+
+
 def modality_id_batch(batch: Mapping) -> AdaptedBatch:
     """Pass grouped images to the model and aligned global class IDs to loss."""
     labels = batch["labels"]
@@ -113,6 +138,8 @@ def modality_id_batch(batch: Mapping) -> AdaptedBatch:
         key: batch[key]
         for key in (
             "sample_ids",
+            "sample_keys",
+            "scene_ids",
             "item_indices",
             "item_positions",
             "modalities",
@@ -123,27 +150,8 @@ def modality_id_batch(batch: Mapping) -> AdaptedBatch:
         )
         if key in batch
     }
-    targets = (
-        {"indices_tuple": batch["indices_tuple"]}
-        if "indices_tuple" in batch
-        else {"labels": labels}
-    )
+    targets = _id_supervision(batch)
     return inputs, targets, {"num_images": len(labels), **metadata}
-
-
-def cross_modal_id_batch(batch: Mapping) -> AdaptedBatch:
-    """Select only cross-modality ID pairs, within each rank's local batch.
-
-    Equal class IDs define positives; unequal IDs define negatives. This is an
-    explicit candidate policy, not a dataset heuristic. Use MetricObjective with
-    distributed=False (no cross-rank candidate gather) and no additional miner.
-    Ordinary DDP parameter synchronization remains owned by Lightning.
-    """
-    model_inputs, loss_kwargs, batch_info = modality_id_batch(batch)
-    from ..datasets.utils.samples import cross_modality_pairs
-
-    indices = cross_modality_pairs(batch["labels"], batch["modalities"])
-    return model_inputs, {"indices_tuple": indices}, batch_info
 
 
 def id_batch(batch: tuple[torch.Tensor, torch.Tensor]) -> AdaptedBatch:
@@ -172,6 +180,8 @@ def stacked_id_batch(batch: Mapping) -> AdaptedBatch:
         key: batch[key]
         for key in (
             "sample_ids",
+            "sample_keys",
+            "scene_ids",
             "item_indices",
             "item_positions",
             "modalities",
@@ -181,7 +191,7 @@ def stacked_id_batch(batch: Mapping) -> AdaptedBatch:
             "row_metadata",
         )
     }
-    return images, {"labels": labels}, {"num_images": len(images), **info}
+    return images, _id_supervision(batch), {"num_images": len(images), **info}
 
 
 def multiview_id_batch(

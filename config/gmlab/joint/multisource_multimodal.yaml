@@ -50,6 +50,8 @@ loss:
   primary_objective:
     type: MetricObjective
     distributed: false
+    positive_modality_pairs: [satellite->drone, drone->satellite]
+    negative_modality_pairs: [satellite->drone, drone->satellite]
 optimizer:
   type: AdamW
   lr: 0.0001
@@ -173,7 +175,7 @@ data:
           batch_size: 4
           shuffle: true
           num_workers: 4
-          collate_fn: group_cross_modal_samples
+          collate_fn: group_samples
       collection_b:
         transform:
           by_modality:
@@ -197,7 +199,7 @@ data:
           batch_size: 4
           shuffle: true
           num_workers: 4
-          collate_fn: group_cross_modal_samples
+          collate_fn: group_samples
   valid:
     sources:
       drone2satellite:

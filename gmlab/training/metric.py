@@ -1,6 +1,6 @@
 """Candidate preparation and a shared PML execution path for metric learning."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 import logging
@@ -20,10 +20,12 @@ from ..losses.objectives import (
     pair_weight_arguments,
 )
 from ..losses.registry import build_loss, build_pml_component
+from .candidate_audit import candidate_audit, label_candidate_audit, audit_stages
 from .collectives import CandidateCollectives
 from .candidates import (
     local_references,
     validate_modality_pairs,
+    filter_binary_candidates,
 )
 from .indices import pair_indices
 from .relations import (
@@ -75,7 +77,7 @@ class MetricObjective(ContextualLoss):
     and pml requires native-wrapper eligibility. One-process execution is local.
     """
 
-    supervision_keys = ("relations",)
+    supervision_keys = ("relations", "modalities", "scene_ids", "sample_ids")
 
     def __init__(
         self,
@@ -90,7 +92,9 @@ class MetricObjective(ContextualLoss):
         custom_loss_module: str | None = None,
         custom_supports_relations: bool | None = None,
         distributed_backend: Literal["auto", "pml", "autograd"] = "auto",
-        modality_pairs=None,
+        positive_modality_pairs: Sequence[str] | None = None,
+        negative_modality_pairs: Sequence[str] | None = None,
+        exclude_same_image: bool = False,
     ) -> None:
         super().__init__()
         if labels_scope not in {"global", "rank"}:
@@ -104,7 +108,12 @@ class MetricObjective(ContextualLoss):
             custom_supports_relations,
         )
         self.relation_resolvers = {}
-        self.modality_pairs = validate_modality_pairs(modality_pairs)
+        self.positive_modality_pairs = validate_modality_pairs(positive_modality_pairs)
+        self.negative_modality_pairs = validate_modality_pairs(negative_modality_pairs)
+        if type(exclude_same_image) is not bool:
+            raise TypeError("exclude_same_image must be bool")
+        self.exclude_same_image = exclude_same_image
+        self.last_candidate_audit = {}
         self.supports_relations = self.input_contract.supports_relations
         if (miner_name is None or miner_name == "no_miner") and miner_kwargs:
             raise ValueError("miner_kwargs requires an enabled miner")
@@ -153,26 +162,41 @@ class MetricObjective(ContextualLoss):
         parameterless = not any(p.requires_grad for p in self.base_loss.parameters())
         return len(set(sizes)) == 1 and self.labels_scope == "global" and parameterless
 
-    def _prepare_native(self, values, labels, indices, pair_weights, collectives):
+    def _prepare_native(
+        self, values, labels, indices, pair_weights, collectives, modalities
+    ):
         """Prepare labels/tuples without changing their meaning or target math."""
         if labels is not None:
             labels = torch.as_tensor(labels, device=values.device)
         elif not self.supports_relations:
             raise ValueError(f"{self.loss_fn_name} requires class IDs")
+        sizes = (
+            collectives.sizes(len(values), values.device)
+            if collectives.active
+            else [len(values)]
+        )
+        rank_ids = collectives.rank_ids(sizes, values.device)
+        modalities = collectives.modality_names(modalities)
         if self._native_wrapper_eligible(
             values, labels, indices, pair_weights, collectives
         ):
+            global_labels = torch.cat(collectives.gather_variable(labels, sizes))
+            before = label_candidate_audit(global_labels, modalities, rank_ids)
             if self.miner is not None:
                 indices = pml_distributed.DistributedMinerWrapper(
                     self.miner, efficient=False
                 )(values, labels)
             reports = None
             if self.miner is not None:
-                sizes = collectives.sizes(len(labels), labels.device)
-                global_labels = torch.cat(collectives.gather_variable(labels, sizes))
                 reports = retention_reports(
                     label_pair_counts(global_labels), indices, values
                 )
+            after = (
+                before
+                if indices is None
+                else candidate_audit(indices, modalities, rank_ids)
+            )
+            self.last_candidate_audit = audit_stages(before, mined=after)
             return PreparedMetric(
                 values, labels, indices, native_wrapper=True, mining_reports=reports
             )
@@ -219,6 +243,11 @@ class MetricObjective(ContextualLoss):
                         pair_weights.to(values), sizes, square=True
                     )
                 )
+        before = (
+            candidate_audit(indices, modalities, rank_ids)
+            if indices is not None
+            else label_candidate_audit(labels, modalities, rank_ids)
+        )
         reports = None
         if self.miner is not None:
             candidates = (
@@ -230,6 +259,12 @@ class MetricObjective(ContextualLoss):
                 self.miner, values, labels=labels, indices_tuple=indices
             )
             reports = retention_reports(candidates, indices, values)
+        after = (
+            before
+            if self.miner is None
+            else candidate_audit(indices, modalities, rank_ids)
+        )
+        self.last_candidate_audit = audit_stages(before, mined=after)
         return PreparedMetric(
             values, labels, indices, pair_weights=pair_weights, mining_reports=reports
         )
@@ -273,7 +308,19 @@ class MetricObjective(ContextualLoss):
             labels=labels,
             labels_scope=self.labels_scope,
             modalities=modalities,
-            modality_pairs=self.modality_pairs,
+        )
+        before = candidate_audit(
+            pair_indices(batch.positive, batch.negative),
+            batch.modalities,
+            batch.rank_ids,
+        )
+        batch = filter_binary_candidates(
+            batch, self.positive_modality_pairs, self.negative_modality_pairs
+        )
+        after = candidate_audit(
+            pair_indices(batch.positive, batch.negative),
+            batch.modalities,
+            batch.rank_ids,
         )
         references = local_references(batch)
         positive, negative = batch.positive, batch.negative
@@ -290,6 +337,9 @@ class MetricObjective(ContextualLoss):
         # differentiable reduction. Reuse the existing rank error boundary.
         check_rank_consistency(
             mining_error, None, enabled=collectives.active and self.miner is not None
+        )
+        self.last_candidate_audit = audit_stages(
+            before, after, candidate_audit(indices, batch.modalities, batch.rank_ids)
         )
         weights = None
         if pair_weights is not None:
@@ -414,9 +464,9 @@ class MetricObjective(ContextualLoss):
         """Return scalar loss/reports for descriptors [A,D] and prepared supervision.
 
         query/key (or embeddings/ref_emb) may instead bind two aligned [M,D]
-        streams with explicit relations or real ID labels. Ordered modality_pairs
-        restrict candidates after identity exclusion. Physical duplicates require
-        scene_ids and sample_ids together. The native single-stream labels/tuples
+        streams with explicit relations or real ID labels. Independent positive and
+        negative modality-pair policies restrict candidates after identity exclusion.
+        Physical duplicates require scene_ids and sample_ids together. The native single-stream labels/tuples
         path remains available; class labels never come from directed annotations.
         Explicit tuples may accompany labels. With distributed execution their
         rank-local indices are offset into the gathered row space; no unobserved
@@ -435,6 +485,7 @@ class MetricObjective(ContextualLoss):
         the positive-pair/triplet anchor indices. It is zero when no explicit
         tuple is prepared; it is not a classification or retrieval accuracy.
         """
+        self.last_candidate_audit = {}
         collectives = CandidateCollectives(self.distributed, gather_fn)
         selection_error = None
         if query is not None:
@@ -447,15 +498,23 @@ class MetricObjective(ContextualLoss):
             key = ref_emb
         id_candidates = labels is not None and (
             key is not None
-            or self.modality_pairs is not None
-            or scene_ids is not None
-            or sample_ids is not None
+            or self.positive_modality_pairs is not None
+            or self.negative_modality_pairs is not None
+            or self.exclude_same_image
         )
         candidate_relations = relations
         error, signature = None, None
         try:
             if selection_error:
                 raise ValueError(selection_error)
+            if indices_tuple is not None and (
+                self.positive_modality_pairs is not None
+                or self.negative_modality_pairs is not None
+                or self.exclude_same_image
+            ):
+                raise ValueError(
+                    "Explicit tuples already select candidates; use labels or relations for candidate policies"
+                )
             if id_candidates:
                 if relations is not None or indices_tuple is not None:
                     raise ValueError(
@@ -493,8 +552,18 @@ class MetricObjective(ContextualLoss):
                 ):
                     raise ValueError("modalities must contain one name per valid row")
                 modalities = tuple(modalities)
-            if self.modality_pairs is not None and modalities is None:
-                raise ValueError("modality_pairs requires modalities")
+            if (
+                self.positive_modality_pairs or self.negative_modality_pairs
+            ) and modalities is None:
+                raise ValueError(
+                    "Nonempty modality-pair eligibility requires modalities"
+                )
+            if (
+                self.exclude_same_image
+                and relations is None
+                and (scene_ids is None or sample_ids is None)
+            ):
+                raise ValueError("exclude_same_image requires scene_ids and sample_ids")
             if key is not None:
                 if relations is None and not id_candidates:
                     raise ValueError(
@@ -515,7 +584,9 @@ class MetricObjective(ContextualLoss):
             ) + (
                 key is not None,
                 id_candidates,
-                self.modality_pairs,
+                self.positive_modality_pairs,
+                self.negative_modality_pairs,
+                self.exclude_same_image,
                 modalities is not None,
                 scene_ids is not None,
                 sample_ids is not None,
@@ -552,7 +623,7 @@ class MetricObjective(ContextualLoss):
                 )
             else:
                 prepared = self._prepare_native(
-                    values, labels, indices_tuple, pair_weights, collectives
+                    values, labels, indices_tuple, pair_weights, collectives, modalities
                 )
             main = self._evaluate(prepared, collectives)
             count = len(prepared.embeddings)

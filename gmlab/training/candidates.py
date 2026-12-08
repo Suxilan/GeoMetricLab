@@ -1,6 +1,7 @@
 """Descriptor candidates and index remapping for prepared metric supervision."""
 
 from typing import NamedTuple
+from collections.abc import Sequence
 
 import torch
 
@@ -29,6 +30,7 @@ class RelationBatch(NamedTuple):
     scores: torch.Tensor | None = None
     modalities: tuple[str, ...] | None = None
     labels: torch.Tensor | None = None
+    rank_ids: torch.Tensor | None = None
 
 
 class RelationReferences(NamedTuple):
@@ -148,8 +150,8 @@ def validate_modality_pairs(pairs):
     """Normalize optional ordered opaque src->dst eligibility names."""
     if pairs is None:
         return None
-    if isinstance(pairs, (str, bytes)) or not pairs:
-        raise ValueError("modality_pairs must be a nonempty sequence")
+    if isinstance(pairs, (str, bytes)) or not isinstance(pairs, Sequence):
+        raise ValueError("modality_pairs must be a sequence")
     values = tuple(pairs)
     if any(
         not isinstance(value, str)
@@ -161,23 +163,54 @@ def validate_modality_pairs(pairs):
     return values
 
 
-def filter_modality_pairs(batch, pairs):
-    """Apply objective eligibility after global GT and identity resolution."""
+def modality_pair_mask(names, pairs, reference):
+    """Build eligibility from opaque ordered names; None means unrestricted."""
     if pairs is None:
-        return batch
-    if batch.modalities is None:
-        raise ValueError("modality_pairs requires aligned modality names")
-    names = batch.modalities
-    eligible = torch.zeros_like(batch.known)
+        return torch.ones_like(reference)
+    if not pairs:
+        return torch.zeros_like(reference)
+    if names is None:
+        raise ValueError("Nonempty modality-pair eligibility requires modalities")
+    eligible = torch.zeros_like(reference)
     for pair in pairs:
         source, target = pair.split("->")
         rows = torch.tensor(
-            [name == source for name in names], device=eligible.device, dtype=torch.bool
+            [name == source for name in names],
+            device=reference.device,
+            dtype=torch.bool,
         )
         cols = torch.tensor(
-            [name == target for name in names], device=eligible.device, dtype=torch.bool
+            [name == target for name in names],
+            device=reference.device,
+            dtype=torch.bool,
         )
         eligible |= rows[:, None] & cols[None, :]
+    return eligible
+
+
+def filter_binary_candidates(batch, positive_pairs, negative_pairs):
+    """Restrict each polarity independently without rewriting observed GT."""
+    return batch._replace(
+        positive=(
+            batch.positive
+            if positive_pairs is None
+            else batch.positive
+            & modality_pair_mask(batch.modalities, positive_pairs, batch.positive)
+        ),
+        negative=(
+            batch.negative
+            if negative_pairs is None
+            else batch.negative
+            & modality_pair_mask(batch.modalities, negative_pairs, batch.negative)
+        ),
+    )
+
+
+def filter_modality_pairs(batch, pairs):
+    """Restrict continuous observation eligibility, independently of polarity."""
+    if pairs is None:
+        return batch
+    eligible = modality_pair_mask(batch.modalities, pairs, batch.known)
     return batch._replace(
         positive=batch.positive & eligible,
         negative=batch.negative & eligible,

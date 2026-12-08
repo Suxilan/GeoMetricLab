@@ -122,23 +122,19 @@ proved without executing them; `--dev` exercises that boundary.
 
 Downstream extensions subclass `GeoPipeline` or `MultimodalPipeline`, overriding
 the relevant `prepare_training`, `prepare_inference`, or selection method. For
-example, an explicit cross-modality-only candidate policy can reuse the existing
-adapter without changing the model or training loop:
+example, candidate eligibility belongs to the objective, independently of the
+stacked/grouped input choice:
 
-```python
-# In an installed downstream module, e.g. my_package.pipeline.
-from gmlab.pipeline import MultimodalPipeline
-from gmlab.training.adapters import cross_modal_id_batch
-
-
-class CrossViewPipeline(MultimodalPipeline):
-    def prepare_training(self, batch, *, layout=None):
-        return cross_modal_id_batch(batch)
+```yaml
+primary_objective:
+  type: MetricObjective
+  positive_modality_pairs: [m1->m2, m2->m1]
+  negative_modality_pairs: null
+  distributed: true
 ```
 
-Use `pipeline.type: my_package.pipeline.CrossViewPipeline`; select the compatible
-rank-local objective (`distributed: false`, no additional miner) required by that
-candidate policy. Subclasses adding inference settings must extend
+This keeps all legal negative pairs and restricts only positives. No custom data
+adapter is needed. Subclasses adding inference settings must extend
 `inference_identity()` so cache identities retain their meaning. No new registry
 entry or core training edit is required for an installed import path.
 
@@ -389,7 +385,8 @@ identity and distinct rows; they are never silently deduplicated.
 | --- | --- |
 | `images` | Stacked `[N,...]`, or modality → `[Nm,...]`; each group has one shape. |
 | `labels` | Optional integer `[N]`, in original row order; present on all rows or none. |
-| `sample_ids` | Physical `(scope, ID)` pairs, including repeated draws. |
+| `scene_ids`, `sample_ids` | Stable int64 physical identities `[N]`, including repeated draws. |
+| `sample_keys` | Original scoped physical identities for inspection. |
 | `item_indices` | Dataset item indices `[N]`, repeated for grouped samples. |
 | `item_positions` | Batch item occurrence positions `[N]`; keeps two draws of the same index as separate groups. |
 | `modalities` | Explicit names in original row order. |
@@ -509,23 +506,27 @@ group runs through that encoder, including its BN. This does not provide separat
 per-modality BN. Use independent encoders or explicit head modules when separate
 state is required. Prediction may contain a single modality.
 
-`group_samples` supplies class IDs for all configured modalities.
-`group_cross_modal_samples` additionally constructs explicit pairs between distinct
-modalities: equal IDs form positives and different IDs form negatives. The current
-cross-view recipe selects this collator and keeps metric candidates rank-local.
-This policy is independent of which model branches share parameters.
+`group_samples` supplies original-row class IDs, modalities and stable integer
+physical identities. `stack_samples` supplies the same facts with stacked inputs.
+Their adapters pass labels directly and optional facts in `supervision`;
+`MetricObjective.supervision_keys` selects those facts automatically through
+`GeoMetricLoss`. Unfiltered single-stream ID objectives retain native PML
+execution even when metadata is present. `exclude_same_image: true` explicitly
+requests physical-duplicate exclusion for that path; relation, filtered and dual
+candidate paths already exclude known repeated physical images.
 
-Grouped inference uses `modality_collate`; its declared layout selects grouped
-image processing automatically. Every original input index retains its row position
-in the descriptor output, including batches containing different modalities.
+Candidate policies are configured on objectives, never in collators. Independent
+`positive_modality_pairs` / `negative_modality_pairs` use null for unrestricted,
+[] for disabled, or ordered src->dst names. Directed continuous objectives use
+one independent `modality_pairs` eligibility setting. Prediction uses the existing
+GT-free modality collate and preserves manifest row positions.
 
 For DDP, ensure batches activate the required branches, or explicitly use a native
 unused-parameter strategy when branches may be absent. Do not add fake images or
-dummy losses. Two-rank CPU tests check gradient averaging with different heads
-active on each rank and `find_unused_parameters=True`. They do not prove global
-cross-view candidate mining. The local cross-view objective still needs meaningful
-positive/negative candidates in each rank's batch. GPU/AMP and convergence of this
-new recipe are not claimed by the CPU integration tests.
+dummy losses. Candidate gathering is same-step cross-rank communication; it does
+not provide cross-batch history. CPU/gloo tests check global objective and DDP
+parameter-gradient equivalence separately from missing-branch tests. They do not
+claim GPU/AMP convergence of a recipe.
 
 ## Extend without modifying the training loop
 
